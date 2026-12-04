@@ -147,3 +147,19 @@ vite.config.ts.timestamp-*
 
 # Turbo Repo
 .turbo
+
+# Credenciales y secretos locales
+.secrets/
+credentials.json
+application_default_credentials.json
+*firebase-adminsdk*.json
+firebase-credentials*.json
+service-account*.json
+serviceAccount*.json
+*.pem
+*.key
+*.p12
+*.pfx
+turnserver.conf
+turn-secret
+turn-secret.*

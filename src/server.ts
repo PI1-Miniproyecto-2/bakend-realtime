@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { createApp } from './app';
+import { createIceConfig } from './services/ice-config.service';
 import { readEnv } from './config/env';
 import { createFirebase } from './config/firebase';
 import { createMessageStore } from './services/message.service';
@@ -7,10 +8,11 @@ import { createCompleteProfileCheck } from './services/profile.service';
 import { createRoomReader, FirestoreRoomAuthorizer } from './services/room.service';
 
 async function start() {
-  const { port, origins, projectId } = readEnv();
+  const { port, origins, projectId, ice } = readEnv();
   const firebase = createFirebase(projectId);
   const app = createApp({
     origins,
+    issueIceConfig: createIceConfig(ice),
     verifyToken: firebase.verifyToken,
     authorizer: new FirestoreRoomAuthorizer(createRoomReader(firebase.firestore)),
     hasCompleteProfile: createCompleteProfileCheck(firebase.firestore),

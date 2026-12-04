@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import type { IssueIceConfig } from '../services/ice-config.service';
 import type { createMediaAccess } from '../services/media-access.service';
 import type { MediaSession, createMediaSessions } from '../services/media-session.service';
 import { isRoomId } from '../services/room.service';
@@ -50,6 +51,7 @@ export function registerWebrtcHandlers(
   socket: RealtimeSocket,
   access: ReturnType<typeof createMediaAccess>,
   media: ReturnType<typeof createMediaSessions>,
+  issueIceConfig?: IssueIceConfig,
 ) {
   const lifetime = new AbortController();
   let tail = Promise.resolve();
@@ -132,6 +134,33 @@ export function registerWebrtcHandlers(
     if (!expected || media.get(roomId, socket) !== expected) throw new RoomError('MEDIA_NOT_JOINED');
     return expected;
   }
+
+  let iceTokens = 4;
+  let lastIceRequest = performance.now();
+  let pendingIceConfig = false;
+
+  socket.on('webrtc:ice-config', (payload, ack) => {
+    const now = performance.now();
+    iceTokens = Math.min(4, iceTokens + (now - lastIceRequest) / 10_000);
+    lastIceRequest = now;
+    if (pendingIceConfig || iceTokens < 1) {
+      fail(ack, new RoomError('MEDIA_LIMIT'));
+      return;
+    }
+    iceTokens--;
+    pendingIceConfig = true;
+    void reply(ack, async () => {
+      const roomId = roomIdFrom(payload);
+      const study = media.study(roomId, socket);
+      if (!study) throw new RoomError('NOT_JOINED');
+      const current = () => !lifetime.signal.aborted && media.study(roomId, socket) === study;
+      await requireAccess(roomId, study.controller.signal, current, 'NOT_JOINED');
+      if (!current()) throw new RoomError('NOT_JOINED');
+      const config = issueIceConfig?.(roomId, socket.data.uid);
+      if (!config) throw new RoomError('ICE_NOT_CONFIGURED');
+      return config;
+    }).finally(() => { pendingIceConfig = false; });
+  });
 
   socket.on('webrtc:join', (payload, ack) => {
     const requestedRoom = fields(payload).roomId;

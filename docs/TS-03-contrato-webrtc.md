@@ -1,4 +1,4 @@
-# TS-03 · Contrato WebRTC · Fase 1
+# TS-03 · Contrato WebRTC
 
 AulaPro usa una malla WebRTC. Socket.IO autentica con Firebase, comprueba el perfil y la membresía vigente y reenvía la señalización. El navegador gestiona un `RTCPeerConnection` por cada otro participante. La presencia y el chat se mantienen en `study:<roomId>` y la videollamada usa `media:<roomId>`. El backend mantiene en memoria el listado y los estados multimedia. SDP, candidatos ICE y pistas multimedia quedan fuera de Firestore.
 
@@ -28,6 +28,10 @@ type Ice = null | {
   sdpMLineIndex?: number | null
   usernameFragment?: string | null
 }
+type IceConfig = Room & {
+  iceServers: Array<{ urls: string[]; username?: string; credential?: string }>
+  expiresAt: number | null
+}
 type ErrorBody = { code: string; message: string }
 type Ack<T> = { ok: true; data: T } | { ok: false; error: ErrorBody }
 ```
@@ -36,6 +40,7 @@ type Ack<T> = { ok: true; data: T } | { ok: false; error: ErrorBody }
 
 | Evento | Payload | `data` en el ack exitoso |
 | --- | --- | --- |
+| `webrtc:ice-config` | `Room` | `IceConfig`, disponible desde study antes de entrar a media. |
 | `webrtc:join` | `Room` | `Joined`, incluido el propio participante en el listado. |
 | `webrtc:leave` | `Room` | `Room` |
 | `webrtc:offer` | `Target & { description: Description<'offer'> }` | `Room` |
@@ -44,6 +49,18 @@ type Ack<T> = { ok: true; data: T } | { ok: false; error: ErrorBody }
 | `webrtc:media-state` | `Room & { cameraEnabled: boolean; micEnabled: boolean }` | `Room` |
 
 Un ack exitoso de SDP o ICE indica que el servidor validó la operación y emitió la señal hacia el socket destinatario. No garantiza su recepción, procesamiento ni el establecimiento exitoso de una conexión WebRTC.
+
+### Obtener servidores ICE
+
+Envía `webrtc:ice-config` con `{"roomId":"Abcdefghij0123456789"}` después del ack de `room:join`. El servidor verifica token, perfil y acceso a la sala, y comprueba que la conexión siga en la misma membresía de study. La configuración se devuelve únicamente mediante ack al solicitante. Si se omite el callback, los errores se emiten por `webrtc:error`.
+
+```json
+{"ok":true,"data":{"roomId":"Abcdefghij0123456789","iceServers":[{"urls":["stun:ice.example.test:3478"]}],"expiresAt":null}}
+```
+
+Cuando hay TURN, su elemento contiene `urls`, `username` y `credential`. `expiresAt` contiene la expiración Unix en segundos. Cuando hay STUN y TURN se devuelven en elementos separados. `username` y `credential` solo aparecen en el elemento TURN.
+
+La solicitud tiene una ráfaga de cuatro por socket, recupera un cupo cada diez segundos y admite una solicitud activa por socket. Ante exceso devuelve `MEDIA_LIMIT`. La verificación comparte los cupos subyacentes del servicio multimedia y tiene un plazo de cinco segundos. La solicitud se procesa fuera de las colas de chat y señalización.
 
 ## Servidor → cliente
 
@@ -84,10 +101,11 @@ Ejemplo de ICE enviado al servidor y error con callback:
 | --- | --- |
 | `INVALID_ROOM` | ID de sala inválido. |
 | `FORBIDDEN` | Identidad, perfil o acceso vigente de la conexión solicitante denegado. |
-| `NOT_JOINED` | El ingreso multimedia requiere unirse primero a study. |
+| `NOT_JOINED` | El ingreso multimedia y la consulta ICE requieren una membresía vigente en study. |
 | `MEDIA_NOT_JOINED` | No hay una sesión multimedia vigente para el remitente de la señal o del estado. |
 | `INVALID_TARGET` | ID inválido, propio, inexistente, de otra sala, desconectado, sin autorización o con sesión sustituida. |
 | `INVALID_SDP` | Tipo distinto del evento, SDP vacío o cadena JSON codificada superior a 28 KiB. |
+| `ICE_NOT_CONFIGURED` | El servidor no tiene URLs STUN ni TURN configuradas. |
 | `INVALID_ICE` | Forma o campos de ICE inválidos. |
 | `INVALID_MEDIA_STATE` | Cámara o micrófono con un valor distinto de un booleano. |
 | `MEDIA_LIMIT` | Se agotó la capacidad de ráfaga, frecuencia o cola de esa conexión. |
@@ -99,14 +117,14 @@ Las señales dirigidas exigen que ambos sockets pertenezcan a study y media en l
 
 ## Ciclo de vida e integración
 
-1. Conectar con `auth: { token: firebaseIdToken }`, esperar el ack de `room:join`, registrar los receptores WebRTC y esperar el ack de `webrtc:join` antes de enviar señales o estados. Crear las conexiones por `peerId` y tratar los listados como fotografías completas. Repetir un ingreso devuelve la fotografía actual y conserva el estado de esa sesión.
+1. Conectar con `auth: { token: firebaseIdToken }`, esperar el ack de `room:join`, solicitar `webrtc:ice-config`, registrar los receptores WebRTC y esperar el ack de `webrtc:join` antes de enviar señales o estados. Crear las conexiones por `peerId` y tratar los listados como fotografías completas. Repetir un ingreso devuelve la fotografía actual y conserva el estado de esa sesión.
 2. Usar el patrón de negociación perfecta para ofertas simultáneas. Ambos peers pueden iniciar negociación. Asignar el rol cortés de manera determinista por par, por ejemplo al de mayor `peerId` en orden lexicográfico. El peer cortés admite la oferta en colisión con rollback cuando corresponda y el otro ignora la oferta y sus candidatos asociados. Serializar el manejo de SDP e ICE dentro de cada conexión del navegador.
 3. Encolar candidatos remotos por peer y generación ICE hasta aplicar la descripción remota correspondiente. Después, aplicar los candidatos y el marcador de fin en orden. Descartar los candidatos de ofertas ignoradas o generaciones sustituidas. Compartir un `uid` no permite reutilizar conexiones ni candidatos entre pestañas.
 4. Ante `webrtc:participant-left`, cerrar la conexión de ese peer y descartar sus candidatos pendientes. Si el `peerId` saliente es el propio, cerrar todas las conexiones de esa sala y detener las pistas locales que ya no se usen. Hacer la misma limpieza local ante `room:deleted`, pérdida de acceso o desconexión. `webrtc:leave` permite seguir usando el chat si el acceso sigue vigente. Cualquier salida de study retira también la sesión de media. Esto incluye expulsiones observadas, eliminación de sala y fallos del observador.
-5. Tras una reconexión obtener un token vigente, repetir ambos ingresos, reconstruir las conexiones con los nuevos IDs y anunciar otra vez los estados locales. Si se sale y reingresa en el mismo socket, esperar los acknowledgements y descartar la señalización guardada de la sesión anterior. El servidor invalida las operaciones pendientes asociadas a la instancia anterior del participante, incluidos ingresos aún sin confirmar. Una denegación tardía carece de efecto sobre una sesión que sustituyó a la verificada.
+5. Tras una reconexión obtener un token vigente, repetir `room:join`, solicitar configuración ICE, repetir `webrtc:join` y reconstruir las conexiones con los nuevos IDs y anunciar otra vez los estados locales. Si se sale y reingresa en el mismo socket, esperar los acknowledgements y descartar la señalización guardada de la sesión anterior. El servidor invalida las operaciones pendientes asociadas a la instancia anterior del participante, incluidos ingresos aún sin confirmar. Una denegación tardía carece de efecto sobre una sesión que sustituyó a la verificada.
 
 ## Límites de esta fase
 
 El servicio utiliza el adaptador en memoria de una sola instancia. La malla exige una conexión y capacidad de subida por cada otro participante. La revocación de token o perfil se detecta al revalidar operaciones, incluidas señales dirigidas a un peer. Los cambios de sala y membresía se observan en Firestore. Los resultados de una lectura de permisos reflejan el instante de esa lectura. Una salida, desconexión o timeout libera la espera de la verificación multimedia. Una llamada al SDK ya iniciada puede seguir activa y conserva su cupo hasta que termine. El servidor ignora su resultado si la sesión cambió y evita iniciar la siguiente lectura si la comprobación ya fue cancelada. Si Firebase sigue sin responder, puede agotarse temporalmente la capacidad multimedia. Chat y sala mantienen sus propias comprobaciones de acceso.
 
-Esta fase cubre la señalización con sockets y Firebase simulado. La segunda fase contempla STUN/TURN, la actualización de Docker y las validaciones de integración con frontend y de transmisión real de audio y video, incluidas reconexiones y redes distintas.
+Las pruebas cubren señalización y configuración ICE con sockets locales y Firebase simulado. La asignación real en TURN y la transmisión de audio y video entre redes quedan pendientes. Consulta la [guía ICE y Docker](TS-03-configuracion-ice-docker.md).

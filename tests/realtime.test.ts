@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { io, type Socket } from 'socket.io-client';
 import { createMediaAccess } from '../src/services/media-access.service';
+import { createIceConfig, type IssueIceConfig } from '../src/services/ice-config.service';
 import { createApp } from '../src/app';
 import type { Message } from '../src/models/message';
 import { createMessageStore } from '../src/services/message.service';
@@ -25,6 +26,7 @@ async function setup(
   t: TestContext,
   useDefaultAuthorizer = false,
   enableRoomEvents = false,
+  issueIceConfig?: IssueIceConfig,
 ) {
   const documents = new Map<string, Record<string, unknown>>();
   const saved: Record<string, unknown>[] = [];
@@ -225,6 +227,7 @@ doc(documentId?: string) {
   const authorizer = new FirestoreRoomAuthorizer(createRoomReader(db));
   const app = createApp({
     origins: [origin],
+    issueIceConfig,
     authorizer: useDefaultAuthorizer ? undefined : authorizer,
     hasCompleteProfile: createCompleteProfileCheck(db),
     async verifyToken(token) {
@@ -1740,3 +1743,110 @@ test('WebRTC aplica una revocación solo a las membresías que seguían vigentes
     roomId: roomB, content: 'La nueva conexión a study sigue vigente',
   })).ok, true);
 });
+
+const issueTestIce = createIceConfig({
+  stunUrls: ['stun:ice.example.test'],
+  turn: { urls: ['turn:ice.example.test'], secret: 'solo-ficticio', ttlSeconds: 3600 },
+}, () => 1_700_000_000_000);
+
+test('ICE config autoriza desde study antes de media y usa el UID autenticado', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA, uid: 'bob' });
+  assert.deepEqual(result, { ok: true, data: issueTestIce(roomA, 'alice') });
+  assert.ok(!JSON.stringify(result).includes('solo-ficticio'));
+});
+
+test('ICE config rechaza ID inválido y solicitudes sin study de miembros y ajenos', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  for (const uid of ['alice', 'carol']) {
+    const client = await connect(uid);
+    const absent = await client.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!absent.ok && absent.error.code, 'NOT_JOINED');
+    const invalid = await client.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: '/users/alice' });
+    assert.equal(!invalid.ok && invalid.error.code, 'INVALID_ROOM');
+  }
+});
+
+for (const denial of ['membresía', 'token'] as const) {
+  test(`ICE config deniega acceso tras perder ${denial}`, webRtcOptions, async t => {
+    const { connect, documents, revoked } = await setup(t, false, false, issueTestIce);
+    const bob = await connect('bob');
+    await joinStudy(bob);
+    if (denial === 'token') revoked.add('bob');
+    else documents.get(`rooms/${roomA}`)!.participantUids = [];
+    const result = await bob.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!result.ok && result.error.code, 'FORBIDDEN');
+  });
+}
+
+test('ICE ausente emite error seguro y conserva chat y señalización anteriores', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  assert.deepEqual(result, { ok: false, error: {
+    code: 'ICE_NOT_CONFIGURED', message: 'El servicio no tiene servidores ICE configurados',
+  } });
+  const error = new Promise<Parameters<ServerEvents['webrtc:error']>[0]>(
+    resolve => alice.once('webrtc:error', resolve),
+  );
+  alice.emit('webrtc:ice-config', { roomId: roomA });
+  assert.equal((await error).code, 'ICE_NOT_CONFIGURED');
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+  const received = new Promise(resolve => bob.once('webrtc:offer', resolve));
+  assert.deepEqual(await alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  }), { ok: true, data: { roomId: roomA } });
+  assert.deepEqual(await received, { roomId: roomA, fromPeerId: alice.id, fromUid: 'alice', description: offer });
+});
+
+test('ICE config limita ráfaga por socket', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA })).ok, true);
+  }
+  const denied = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  assert.equal(!denied.ok && denied.error.code, 'MEDIA_LIMIT');
+});
+
+for (const interruption of ['salida', 'desconexión'] as const) {
+  test(`ICE config descarta una verificación pendiente tras ${interruption}`, webRtcOptions, async t => {
+    let issued = 0;
+    const { connect, tokenChecks } = await setup(t, false, false, (roomId, uid) => {
+      issued++;
+      return issueTestIce(roomId, uid);
+    });
+    const alice = await connect('alice');
+    await joinStudy(alice);
+    const entered = gate();
+    const resume = gate();
+    t.after(resume.resolve);
+    tokenChecks.set('alice', async () => {
+      tokenChecks.delete('alice');
+      entered.resolve();
+      await resume.promise;
+    });
+    const pending = alice.timeout(1500).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    await entered.promise;
+    const second = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!second.ok && second.error.code, 'MEDIA_LIMIT');
+    assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+    if (interruption === 'salida') {
+      assert.equal((await alice.timeout(1000).emitWithAck('room:leave', { roomId: roomA })).ok, true);
+      const result = await pending;
+      assert.equal(!result.ok && result.error.code, 'NOT_JOINED');
+    } else {
+      const rejected = assert.rejects(pending);
+      alice.disconnect();
+      await rejected;
+      await connection(alice);
+    }
+    await joinStudy(alice);
+    assert.equal((await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA })).ok, true);
+    resume.resolve();
+    await joinStudy(alice);
+    assert.equal(issued, 1);
+  });
+}

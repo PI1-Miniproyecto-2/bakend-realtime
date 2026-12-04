@@ -8,6 +8,7 @@ import type { RealtimeServer } from './sockets/contracts';
 import { registerRoomHandlers } from './sockets/room.handlers';
 import type { Firestore } from 'firebase-admin/firestore';
 import { registerWebrtcHandlers } from './sockets/webrtc.handlers';
+import type { IssueIceConfig } from './services/ice-config.service';
 import { createMediaAccess } from './services/media-access.service';
 import { createMediaSessions } from './services/media-session.service';
 import { registerRoomEvents } from './services/room-events.service';
@@ -19,6 +20,7 @@ interface AppOptions {
   hasCompleteProfile: CompleteProfileCheck;
   authorizer?: RoomAuthorizer;
   firestore?: Firestore;
+  issueIceConfig?: IssueIceConfig;
 }
 
 export function createApp(options: AppOptions) {
@@ -46,7 +48,7 @@ export function createApp(options: AppOptions) {
   io.use(socketAuth(options.verifyToken, options.hasCompleteProfile));
   io.on('connection', socket => {
     const drainRoom = registerRoomHandlers(io, socket, authorizer, options.messages);
-    const drainMedia = registerWebrtcHandlers(io, socket, access, media);
+    const drainMedia = registerWebrtcHandlers(io, socket, access, media, options.issueIceConfig);
     const drain = async () => { await Promise.all([drainRoom(), drainMedia()]); };
     sessions.add(drain);
     socket.on('disconnect', () => {

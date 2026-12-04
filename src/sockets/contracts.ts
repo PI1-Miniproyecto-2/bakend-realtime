@@ -1,3 +1,4 @@
+import type { IceConfig } from '../services/ice-config.service';
 import type { MediaParticipant } from '../models/media-participant';
 
 import type { Server, Socket } from 'socket.io';
@@ -5,6 +6,7 @@ import type { Message, MessageHistory } from '../models/message';
 
 const messages = {
   INVALID_SDP: 'Descripción SDP inválida',
+  ICE_NOT_CONFIGURED: 'El servicio no tiene servidores ICE configurados',
   INVALID_ICE: 'Candidato ICE inválido',
   INVALID_MEDIA_STATE: 'Los estados de cámara y micrófono deben ser booleanos',
   INVALID_TARGET: 'El participante destinatario no está disponible',
@@ -75,6 +77,7 @@ export interface DescriptionSignal<T extends 'offer' | 'answer'> extends SignalO
 }
 
 export interface ClientEvents {
+  'webrtc:ice-config': (payload: unknown, ack?: Reply<IceConfig>) => void;
   'webrtc:join': (payload: unknown, ack?: Reply<MediaJoin>) => void;
   'webrtc:leave': (payload: unknown, ack?: Reply<RoomPayload>) => void;
   'webrtc:offer': (payload: unknown, ack?: Reply<RoomPayload>) => void;

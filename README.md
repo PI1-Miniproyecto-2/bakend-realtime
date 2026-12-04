@@ -1,6 +1,6 @@
 # Salón de Estudio Colaborativo · Servicio de tiempo real
 
-TS-02 usa un servidor HTTP de Node.js con Socket.IO para salas, presencia y chat. Firebase Admin verifica la identidad y Firestore almacena los perfiles, las salas de US-06 y los mensajes. La API REST administra las salas. Realtime consulta esas salas y escribe únicamente en `realtime_messages`.
+AulaPro usa un servidor HTTP de Node.js con Socket.IO para salas, presencia y chat. Firebase Admin verifica la identidad y Firestore almacena los perfiles, las salas de US-06 y los mensajes. La API REST administra las salas. Realtime consulta esas salas y escribe únicamente en `realtime_messages`. TS-03 añade señalización WebRTC y configuración STUN/TURN para el navegador.
 
 ## Ejecución local
 
@@ -13,6 +13,10 @@ Requiere Node.js 20 o superior. Ejecuta `npm ci`, copia `.env.example` a `.env` 
 | `CORS_ORIGINS` | Orígenes HTTP(S) exactos, separados por comas. En desarrollo se usa `http://localhost:5173` por defecto. |
 | `FIREBASE_PROJECT_ID` | ID obligatorio del proyecto. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Ruta opcional a un archivo externo compatible con ADC. |
+| `STUN_URLS` | URLs opcionales `stun:` o `stuns:`, separadas por comas. |
+| `TURN_URLS` | URLs opcionales `turn:` o `turns:`, separadas por comas. |
+| `TURN_SHARED_SECRET` | Secreto del backend compartido con Coturn, obligatorio cuando se configura TURN. |
+| `TURN_TTL_SECONDS` | Vigencia de TURN REST, de 60 a 86400 segundos. Valor predeterminado 3600. |
 | `HOST_PORT` | Puerto publicado por Compose en `127.0.0.1`. Predeterminado `3001`. |
 
 - `npm run dev` inicia el servicio en modo observación.
@@ -23,30 +27,13 @@ Requiere Node.js 20 o superior. Ejecuta `npm ci`, copia `.env.example` a `.env` 
 ## Docker y Compose
 
 ```sh
-docker build -t salon-realtime:ts02 .
-docker compose config
+docker compose --env-file .env.example config --quiet
+docker compose --env-file .env.example build
 ```
 
-El Dockerfile usa Node.js 22 y ejecuta JavaScript compilado con el usuario `node`. Compose levanta solamente realtime. Su dependencia externa es Firebase. La configuración de la API vive en su propio repositorio.
+La imagen usa Node.js 22 y el usuario `node`. Compose publica Realtime en `127.0.0.1` y usa el healthcheck HTTP del Dockerfile. Para usar Firebase desde Docker, proporciona ADC en tiempo de ejecución. El archivo complementario `docker-compose.adc.yml` permite montar un ADC externo en solo lectura con el UID local. La configuración de despliegue puede usar la identidad ADC de la plataforma.
 
-Para Firebase desde Compose, proporciona ADC en tiempo de ejecución. Si tienes un archivo ADC autorizado, monta el archivo en solo lectura mediante un override local. Guarda el override fuera del repositorio y exporta `REALTIME_ADC_FILE` con la ruta absoluta al archivo. El usuario `node` del contenedor debe poder leerlo.
-
-```yaml
-services:
-  realtime:
-    environment:
-      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-adc.json
-    volumes:
-      - type: bind
-        source: ${REALTIME_ADC_FILE:?Indica la ruta al archivo ADC}
-        target: /run/secrets/firebase-adc.json
-        read_only: true
-```
-
-```sh
-docker compose -f docker-compose.yml -f /ruta/externa/compose.adc.yml up --build
-curl --fail http://127.0.0.1:3001/health
-```
+En el navegador, solicita `webrtc:ice-config` después del ack de `room:join` y antes de crear los `RTCPeerConnection`. Chat y salas pueden operar con la configuración ICE vacía. El evento responde con `ICE_NOT_CONFIGURED` en ese caso. Consulta el [contrato WebRTC](docs/TS-03-contrato-webrtc.md) y la [guía de configuración ICE y Docker](docs/TS-03-configuracion-ice-docker.md).
 
 ## Preparación para Render
 
