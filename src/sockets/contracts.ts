@@ -1,8 +1,17 @@
+import type { IceConfig } from '../services/ice-config.service';
+import type { MediaParticipant } from '../models/media-participant';
 
 import type { Server, Socket } from 'socket.io';
 import type { Message, MessageHistory } from '../models/message';
 
 const messages = {
+  INVALID_SDP: 'Descripción SDP inválida',
+  ICE_NOT_CONFIGURED: 'El servicio no tiene servidores ICE configurados',
+  INVALID_ICE: 'Candidato ICE inválido',
+  INVALID_MEDIA_STATE: 'Los estados de cámara y micrófono deben ser booleanos',
+  INVALID_TARGET: 'El participante destinatario no está disponible',
+  MEDIA_NOT_JOINED: 'Debes entrar a la videollamada primero',
+  MEDIA_LIMIT: 'Demasiadas operaciones de videollamada',
   INVALID_ROOM: 'Identificador de sala inválido',
   FORBIDDEN: 'Acceso a la sala denegado',
   NOT_JOINED: 'Debes entrar a la sala primero',
@@ -41,7 +50,41 @@ export interface Presence extends RoomPayload {
   users: string[];
 }
 
+export interface Participants extends RoomPayload {
+  participants: MediaParticipant[];
+}
+
+export interface MediaJoin extends Participants {
+  peerId: string;
+}
+
+export type ParticipantEvent = RoomPayload & MediaParticipant;
+
+export interface IceCandidate {
+  candidate: string;
+  sdpMid?: string | null;
+  sdpMLineIndex?: number | null;
+  usernameFragment?: string | null;
+}
+
+export interface SignalOrigin extends RoomPayload {
+  fromPeerId: string;
+  fromUid: string;
+}
+
+export interface DescriptionSignal<T extends 'offer' | 'answer'> extends SignalOrigin {
+  description: { type: T; sdp: string };
+}
+
 export interface ClientEvents {
+  'webrtc:ice-config': (payload: unknown, ack?: Reply<IceConfig>) => void;
+  'webrtc:join': (payload: unknown, ack?: Reply<MediaJoin>) => void;
+  'webrtc:leave': (payload: unknown, ack?: Reply<RoomPayload>) => void;
+  'webrtc:offer': (payload: unknown, ack?: Reply<RoomPayload>) => void;
+  'webrtc:answer': (payload: unknown, ack?: Reply<RoomPayload>) => void;
+  'webrtc:ice-candidate': (payload: unknown, ack?: Reply<RoomPayload>) => void;
+  'webrtc:media-state': (payload: unknown, ack?: Reply<RoomPayload>) => void;
+
   'room:join': (
     payload: unknown,
     ack?: Reply<RoomPayload>
@@ -65,6 +108,15 @@ export interface ClientEvents {
 }
 
 export interface ServerEvents {
+  'webrtc:participants': (payload: Participants) => void;
+  'webrtc:participant-joined': (payload: ParticipantEvent) => void;
+  'webrtc:participant-left': (payload: ParticipantEvent) => void;
+  'webrtc:offer': (payload: DescriptionSignal<'offer'>) => void;
+  'webrtc:answer': (payload: DescriptionSignal<'answer'>) => void;
+  'webrtc:ice-candidate': (payload: SignalOrigin & { candidate: IceCandidate | null }) => void;
+  'webrtc:media-state': (payload: ParticipantEvent) => void;
+  'webrtc:error': (error: ErrorBody) => void;
+
   'chat:message': (message: Message) => void;
   'room:users': (presence: Presence) => void;
   'room:error': (error: ErrorBody) => void;
@@ -83,7 +135,7 @@ export interface ServerEvents {
 
 interface Session {
   uid: string;
-  revalidate: () => Promise<boolean>;
+  revalidate: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 export type RealtimeServer = Server<

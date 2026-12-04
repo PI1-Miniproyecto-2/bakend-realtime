@@ -1,3 +1,5 @@
+import { readIceEnv } from './ice';
+
 export function readEnv() {
   const port = Number(process.env.PORT ?? 3001);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -22,5 +24,5 @@ export function readEnv() {
     throw new Error('FIREBASE_PROJECT_ID es obligatorio');
   }
 
-  return { port, origins, projectId };
+  return { port, origins, projectId, ice: readIceEnv(process.env) };
 }

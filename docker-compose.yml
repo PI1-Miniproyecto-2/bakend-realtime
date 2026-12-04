@@ -10,3 +10,7 @@ services:
       PORT: "${PORT:-3001}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173}"
       FIREBASE_PROJECT_ID: "${FIREBASE_PROJECT_ID:-}"
+      STUN_URLS: "${STUN_URLS:-}"
+      TURN_URLS: "${TURN_URLS:-}"
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:-}"
+      TURN_TTL_SECONDS: "${TURN_TTL_SECONDS:-3600}"

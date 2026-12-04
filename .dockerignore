@@ -6,4 +6,8 @@
 !src/
 !src/**/*.ts
 node_modules
-.env*
+**/.env*
+**/.secrets
+**/*.pem
+**/*.key
+**/*.log

@@ -17,7 +17,7 @@ import {
   type Reply,
 } from './contracts';
 
-function roomIdFrom(payload: unknown): string {
+export function roomIdFrom(payload: unknown): string {
   const roomId =
     payload &&
     typeof payload === 'object' &&
@@ -34,7 +34,32 @@ function roomIdFrom(payload: unknown): string {
 
 // La sala interna no puede confundirse
 // con la sala privada de un socket.
-const channel = (roomId: string) => `study:${roomId}`;
+export const studyChannel = (roomId: string) => `study:${roomId}`;
+
+function broadcastPresence(io: RealtimeServer, roomId: string) {
+  const users = new Set<string>();
+
+  for (
+    const id of
+    io.sockets.adapter.rooms.get(studyChannel(roomId)) ?? []
+  ) {
+    const member = io.sockets.sockets.get(id);
+
+    if (member) users.add(member.data.uid);
+  }
+
+  io.to(studyChannel(roomId)).emit('room:users', {
+    roomId,
+    users: [...users],
+  });
+}
+
+export async function leaveStudy(io: RealtimeServer, socket: RealtimeSocket, roomId: string) {
+  if (socket.rooms.has(studyChannel(roomId))) {
+    await socket.leave(studyChannel(roomId));
+    broadcastPresence(io, roomId);
+  }
+}
 
 export function registerRoomHandlers(
   io: RealtimeServer,
@@ -45,31 +70,6 @@ export function registerRoomHandlers(
   const { uid } = socket.data;
   let pending = Promise.resolve();
 
-  function broadcastPresence(roomId: string) {
-    const users = new Set<string>();
-
-    for (
-      const id of
-      io.sockets.adapter.rooms.get(channel(roomId)) ?? []
-    ) {
-      const member = io.sockets.sockets.get(id);
-
-      if (member) users.add(member.data.uid);
-    }
-
-    io.to(channel(roomId)).emit('room:users', {
-      roomId,
-      users: [...users],
-    });
-  }
-
-  async function leaveRoom(roomId: string) {
-    if (socket.rooms.has(channel(roomId))) {
-      await socket.leave(channel(roomId));
-      broadcastPresence(roomId);
-    }
-  }
-
   async function requireAccess(roomId: string) {
     const allowed =
       await socket.data.revalidate() &&
@@ -77,14 +77,14 @@ export function registerRoomHandlers(
         .catch(() => false);
 
     if (!allowed) {
-      await leaveRoom(roomId);
+      await leaveStudy(io, socket, roomId);
       throw new RoomError('FORBIDDEN');
     }
   }
 
   function handle<T>(
     ack: Reply<T> | undefined,
-    operation: () => Promise<T>
+    operation: () => Promise<T>,
   ) {
     // Conserva el orden de las operaciones
     // emitidas por este socket.
@@ -134,8 +134,8 @@ export function registerRoomHandlers(
       await requireAccess(roomId);
 
       if (socket.connected) {
-        await socket.join(channel(roomId));
-        broadcastPresence(roomId);
+        await socket.join(studyChannel(roomId));
+        broadcastPresence(io, roomId);
       }
 
       return { roomId };
@@ -147,7 +147,7 @@ export function registerRoomHandlers(
     handle(ack, async () => {
       const roomId = roomIdFrom(payload);
 
-      await leaveRoom(roomId);
+      await leaveStudy(io, socket, roomId);
 
       return { roomId };
     })
@@ -170,7 +170,7 @@ export function registerRoomHandlers(
         throw new RoomError('INVALID_MESSAGE');
       }
 
-      if (!socket.rooms.has(channel(roomId))) {
+      if (!socket.rooms.has(studyChannel(roomId))) {
         throw new RoomError('NOT_JOINED');
       }
 
@@ -188,7 +188,7 @@ export function registerRoomHandlers(
         throw new RoomError('PERSISTENCE_ERROR');
       });
 
-      io.to(channel(roomId)).emit(
+      io.to(studyChannel(roomId)).emit(
         'chat:message',
         message
       );
@@ -236,7 +236,7 @@ export function registerRoomHandlers(
       }
 
       // El usuario debe estar conectado a la sala.
-      if (!socket.rooms.has(channel(roomId))) {
+      if (!socket.rooms.has(studyChannel(roomId))) {
         throw new RoomError('NOT_JOINED');
       }
 
@@ -286,7 +286,7 @@ export function registerRoomHandlers(
   });
 
   socket.on('disconnect', () => {
-    disconnectedRooms.forEach(broadcastPresence);
+    disconnectedRooms.forEach(roomId => broadcastPresence(io, roomId));
   });
 
   return () => pending;

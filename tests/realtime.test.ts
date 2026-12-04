@@ -4,12 +4,14 @@ import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { io, type Socket } from 'socket.io-client';
+import { createMediaAccess } from '../src/services/media-access.service';
+import { createIceConfig, type IssueIceConfig } from '../src/services/ice-config.service';
 import { createApp } from '../src/app';
 import type { Message } from '../src/models/message';
 import { createMessageStore } from '../src/services/message.service';
 import { createCompleteProfileCheck } from '../src/services/profile.service';
 import { createRoomReader, FirestoreRoomAuthorizer } from '../src/services/room.service';
-import type { ClientEvents, Presence, ServerEvents } from '../src/sockets/contracts';
+import type { ClientEvents, MediaJoin, Presence, Reply, ServerEvents } from '../src/sockets/contracts';
 
 type Client = Socket<ServerEvents, ClientEvents>;
 const origin = 'http://localhost:5173';
@@ -24,11 +26,14 @@ async function setup(
   t: TestContext,
   useDefaultAuthorizer = false,
   enableRoomEvents = false,
+  issueIceConfig?: IssueIceConfig,
 ) {
   const documents = new Map<string, Record<string, unknown>>();
   const saved: Record<string, unknown>[] = [];
   const roomReads: string[] = [];
   const revoked = new Set(['revoked']);
+  const tokenChecks = new Map<string, () => Promise<void>>();
+  const observerErrors = new Map<string, (error: Error) => void>();
     type RoomSnapshot = {
     exists: boolean;
     data: () => Record<string, unknown> | undefined;
@@ -83,7 +88,8 @@ async function setup(
           };
         },
 
-        onSnapshot(callback: (snapshot: RoomSnapshot) => void) {
+        onSnapshot(callback: (snapshot: RoomSnapshot) => void, onError: (error: Error) => void) {
+          observerErrors.set(path, onError);
           listeners.set(path, callback);
 
           queueMicrotask(() => {
@@ -100,6 +106,7 @@ async function setup(
           return () => {
             if (listeners.get(path) === callback) {
               listeners.delete(path);
+              observerErrors.delete(path);
             }
           };
         },
@@ -220,9 +227,11 @@ doc(documentId?: string) {
   const authorizer = new FirestoreRoomAuthorizer(createRoomReader(db));
   const app = createApp({
     origins: [origin],
+    issueIceConfig,
     authorizer: useDefaultAuthorizer ? undefined : authorizer,
     hasCompleteProfile: createCompleteProfileCheck(db),
     async verifyToken(token) {
+      await tokenChecks.get(token)?.();
       if (revoked.has(token) || !['alice', 'bob', 'carol', 'incomplete', 'deleted', 'tenant', 'anonymous'].includes(token)) {
         throw new Error('detalle privado');
       }
@@ -276,6 +285,9 @@ doc(documentId?: string) {
     revoked,
     publishRoom,
     listeners,
+    observerErrors,
+    tokenChecks,
+    close: app.close,
   };
   
 }
@@ -1146,3 +1158,695 @@ test('Realtime: deja de escuchar Firestore cuando la sala queda vacía', {
     false
   );
 });
+
+async function joinStudy(socket: Client, roomId = roomA) {
+  assert.deepEqual(await socket.timeout(1000).emitWithAck('room:join', { roomId }),
+    { ok: true, data: { roomId } });
+}
+
+async function joinMedia(socket: Client, roomId = roomA): Promise<MediaJoin> {
+  const result: Parameters<Reply<MediaJoin>>[0] = await socket.timeout(1000).emitWithAck('webrtc:join', { roomId });
+  assert.equal(result.ok, true);
+  return result.data;
+}
+
+async function mediaFixture(t: TestContext, observe = false) {
+  const fixture = await setup(t, false, observe);
+  const alice = await fixture.connect('alice');
+  const bob = await fixture.connect('bob');
+  await Promise.all([joinStudy(alice), joinStudy(bob)]);
+  await joinMedia(alice);
+  await joinMedia(bob);
+  return { ...fixture, alice, bob };
+}
+
+function nextParticipantLeft(socket: Client) {
+  return new Promise<Parameters<ServerEvents['webrtc:participant-left']>[0]>(
+    resolve => socket.once('webrtc:participant-left', resolve),
+  );
+}
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const offer = { type: 'offer', sdp: 'v=0\r\n' };
+const answer = { type: 'answer', sdp: 'v=0\r\n' };
+const candidate = {
+  candidate: 'candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host',
+  sdpMid: '0', sdpMLineIndex: 0, usernameFragment: null,
+};
+const webRtcOptions = { timeout: 5000 };
+
+test('WebRTC admite al propietario y publica el listado inicial', webRtcOptions, async t => {
+  const { connect } = await setup(t);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const list = new Promise<Parameters<ServerEvents['webrtc:participants']>[0]>(
+    resolve => alice.once('webrtc:participants', resolve),
+  );
+  const own = { peerId: alice.id, uid: 'alice', cameraEnabled: false, micEnabled: false };
+  assert.deepEqual(await joinMedia(alice), { roomId: roomA, peerId: alice.id, participants: [own] });
+  assert.deepEqual(await list, { roomId: roomA, participants: [own] });
+});
+
+test('WebRTC rechaza entrada sin study y sin membresía', webRtcOptions, async t => {
+  const { connect } = await setup(t);
+  const alice = await connect('alice');
+  const carol = await connect('carol');
+  const missing = await alice.timeout(1000).emitWithAck('webrtc:join', { roomId: roomA });
+  const forbidden = await carol.timeout(1000).emitWithAck('webrtc:join', { roomId: roomA, uid: 'alice' });
+  assert.equal(!missing.ok && missing.error.code, 'NOT_JOINED');
+  assert.equal(!forbidden.ok && forbidden.error.code, 'FORBIDDEN');
+  const invalid = await alice.timeout(1000).emitWithAck('webrtc:join', { roomId: '../users/alice' });
+  assert.equal(!invalid.ok && invalid.error.code, 'INVALID_ROOM');
+});
+
+test('WebRTC retransmite SDP solo al destinatario y toma la identidad del socket', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  const other = await connect('alice');
+  await joinStudy(other);
+  await joinMedia(other);
+  let leaks = 0;
+  other.on('webrtc:offer', () => leaks++);
+  alice.on('webrtc:offer', () => leaks++);
+  const incomingOffer = new Promise<Parameters<ServerEvents['webrtc:offer']>[0]>(
+    resolve => bob.once('webrtc:offer', resolve),
+  );
+  assert.deepEqual(await alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: { ...offer, extra: 'descartado' },
+    fromPeerId: other.id, fromUid: 'carol', peerId: other.id, uid: 'carol',
+  }), { ok: true, data: { roomId: roomA } });
+  assert.deepEqual(await incomingOffer, {
+    roomId: roomA, fromPeerId: alice.id, fromUid: 'alice', description: offer,
+  });
+  const incomingAnswer = new Promise<Parameters<ServerEvents['webrtc:answer']>[0]>(
+    resolve => alice.once('webrtc:answer', resolve),
+  );
+  assert.equal((await bob.timeout(1000).emitWithAck('webrtc:answer', {
+    roomId: roomA, targetPeerId: alice.id, description: answer,
+  })).ok, true);
+  assert.deepEqual(await incomingAnswer, {
+    roomId: roomA, fromPeerId: bob.id, fromUid: 'bob', description: answer,
+  });
+  await joinMedia(other);
+  assert.equal(leaks, 0);
+});
+
+test('WebRTC retransmite ICE ordenado y admite ambos marcadores de fin', webRtcOptions, async t => {
+  const { alice, bob, saved } = await mediaFixture(t);
+  const received: unknown[] = [];
+  const complete = new Promise<void>(resolve => bob.on('webrtc:ice-candidate', payload => {
+    received.push(payload);
+    if (received.length === 3) resolve();
+  }));
+  const candidates = [candidate, { candidate: '' }, null];
+  const acks = await Promise.all(candidates.map(value => alice.timeout(1000).emitWithAck(
+    'webrtc:ice-candidate', { roomId: roomA, targetPeerId: bob.id, candidate: value },
+  )));
+  assert.ok(acks.every(result => result.ok));
+  await complete;
+  assert.deepEqual(received, candidates.map(value => ({
+    roomId: roomA, fromPeerId: alice.id, fromUid: 'alice', candidate: value,
+  })));
+  assert.deepEqual(saved, []);
+});
+
+test('WebRTC rechaza el tipo, contenido y tamaño de SDP inválido', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  for (const description of [answer, { type: 'offer', sdp: '  ' }, null,
+    { type: 'offer', sdp: 7 }, { type: 'offer', sdp: 'ñ'.repeat(15_000) }]) {
+    const result = await alice.timeout(1000).emitWithAck('webrtc:offer', {
+      roomId: roomA, targetPeerId: bob.id, description,
+    });
+    assert.equal(!result.ok && result.error.code, 'INVALID_SDP');
+  }
+  const result = await alice.timeout(1000).emitWithAck('webrtc:answer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  });
+  assert.equal(!result.ok && result.error.code, 'INVALID_SDP');
+});
+
+test('WebRTC rechaza campos ICE inválidos', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  for (const value of [undefined, [], { candidate: 5 }, { candidate: 'x', sdpMid: '0' },
+    { candidate: candidate.candidate }, { ...candidate, sdpMid: false },
+    { ...candidate, sdpMLineIndex: -1 }, { ...candidate, sdpMLineIndex: 1.5 },
+    { ...candidate, usernameFragment: 5 }, { ...candidate, candidate: 'x'.repeat(4097) }]) {
+    const result = await alice.timeout(1000).emitWithAck('webrtc:ice-candidate', {
+      roomId: roomA, targetPeerId: bob.id, candidate: value,
+    });
+    assert.equal(!result.ok && result.error.code, 'INVALID_ICE');
+  }
+});
+
+test('WebRTC rechaza destinos inexistentes, propios, de otra sala o solo en study', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  const carol = await connect('carol');
+  const tab = await connect('bob');
+  await joinStudy(carol, roomB);
+  await joinMedia(carol, roomB);
+  await joinStudy(tab);
+  for (const targetPeerId of ['inexistente', alice.id, carol.id, tab.id]) {
+    const result = await alice.timeout(1000).emitWithAck('webrtc:offer', {
+      roomId: roomA, targetPeerId, description: offer,
+    });
+    assert.equal(!result.ok && result.error.code, 'INVALID_TARGET');
+  }
+  const result = await tab.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  });
+  assert.equal(!result.ok && result.error.code, 'MEDIA_NOT_JOINED');
+});
+
+test('WebRTC admite ingresos simultáneos, varias pestañas e ingreso idempotente', webRtcOptions, async t => {
+  const { connect } = await setup(t);
+  const [alice, tab, bob] = await Promise.all(['alice', 'alice', 'bob'].map(connect));
+  const sockets = [alice, tab, bob];
+  await Promise.all(sockets.map(socket => joinStudy(socket)));
+  const joined: string[] = [];
+  alice.on('webrtc:participant-joined', participant => joined.push(participant.peerId));
+  await Promise.all(sockets.map(socket => joinMedia(socket)));
+  const repeated = await joinMedia(alice);
+  assert.equal(repeated.peerId, alice.id);
+  assert.deepEqual(new Set(repeated.participants.map(participant => participant.peerId)),
+    new Set(sockets.map(socket => socket.id)));
+  assert.equal(repeated.participants.filter(participant => participant.uid === 'alice').length, 2);
+  const count = joined.length;
+  await joinMedia(tab);
+  await joinMedia(alice);
+  assert.equal(joined.length, count);
+});
+
+test('WebRTC difunde estados válidos solo en media y los incorpora al listado', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  const tab = await connect('bob');
+  await joinStudy(tab);
+  let leaked = false;
+  tab.on('webrtc:media-state', () => { leaked = true; });
+  const updated = new Promise<Parameters<ServerEvents['webrtc:media-state']>[0]>(
+    resolve => bob.once('webrtc:media-state', resolve),
+  );
+  const update = { roomId: roomA, cameraEnabled: true, micEnabled: false };
+  assert.equal((await alice.timeout(1000).emitWithAck('webrtc:media-state', {
+    ...update, peerId: bob.id, uid: 'bob',
+  })).ok, true);
+  assert.deepEqual(await updated, { ...update, peerId: alice.id, uid: 'alice' });
+  const list = await joinMedia(bob);
+  assert.equal(list.participants.find(participant => participant.peerId === alice.id)?.cameraEnabled, true);
+  await joinStudy(tab);
+  assert.equal(leaked, false);
+  const invalid = await alice.timeout(1000).emitWithAck('webrtc:media-state', {
+    roomId: roomA, cameraEnabled: 'true', micEnabled: 0,
+  });
+  assert.equal(!invalid.ok && invalid.error.code, 'INVALID_MEDIA_STATE');
+});
+
+test('WebRTC leave es idempotente y conserva el chat', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const left = nextParticipantLeft(alice);
+  let departures = 0;
+  alice.on('webrtc:participant-left', () => departures++);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await bob.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+  }
+  assert.equal((await left).peerId, bob.id);
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+  assert.equal(departures, 1);
+  assert.equal((await bob.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+});
+
+test('WebRTC limpia al salir de study y exige volver a entrar', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const left = nextParticipantLeft(alice);
+  assert.equal((await bob.timeout(1000).emitWithAck('room:leave', { roomId: roomA })).ok, true);
+  assert.equal((await left).peerId, bob.id);
+  const result = await bob.timeout(1000).emitWithAck('webrtc:join', { roomId: roomA });
+  assert.equal(!result.ok && result.error.code, 'NOT_JOINED');
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+});
+
+test('WebRTC limpia al desconectar y asigna otro peerId al reconectar', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const oldId = bob.id;
+  const left = nextParticipantLeft(alice);
+  bob.disconnect();
+  assert.equal((await left).peerId, oldId);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: oldId, description: offer,
+  });
+  assert.equal(!result.ok && result.error.code, 'INVALID_TARGET');
+  await connection(bob);
+  await joinStudy(bob);
+  const rejoined = await joinMedia(bob);
+  assert.notEqual(rejoined.peerId, oldId);
+  assert.ok(!rejoined.participants.some(participant => participant.peerId === oldId));
+});
+
+test('WebRTC limpia al eliminar la sala observada', webRtcOptions, async t => {
+  const { alice, bob, documents, publishRoom, listeners } = await mediaFixture(t, true);
+  const ownDeparture = new Promise<void>(resolve => bob.on('webrtc:participant-left', participant => {
+    if (participant.peerId === bob.id) resolve();
+  }));
+  documents.delete(`rooms/${roomA}`);
+  publishRoom(roomA);
+  await ownDeparture;
+  const result = await alice.timeout(1000).emitWithAck('webrtc:join', { roomId: roomA });
+  assert.equal(!result.ok && result.error.code, 'FORBIDDEN');
+  assert.equal(listeners.size, 0);
+});
+
+test('WebRTC limpia al observar pérdida de membresía', webRtcOptions, async t => {
+  const { alice, bob, documents, publishRoom } = await mediaFixture(t, true);
+  const left = nextParticipantLeft(alice);
+  documents.get(`rooms/${roomA}`)!.participantUids = [];
+  publishRoom(roomA);
+  assert.equal((await left).peerId, bob.id);
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+});
+
+test('WebRTC revalida autenticación del destinatario y limpia su sesión revocada', webRtcOptions, async t => {
+  const { alice, bob, revoked } = await mediaFixture(t);
+  const left = nextParticipantLeft(alice);
+  revoked.add('bob');
+  const result = await alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  });
+  assert.equal(!result.ok && result.error.code, 'INVALID_TARGET');
+  assert.equal((await left).peerId, bob.id);
+  assert.ok(bob.connected);
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+});
+
+test('WebRTC limpia autenticación del remitente y emite errores seguros sin callback', webRtcOptions, async t => {
+  const { alice, bob, revoked } = await mediaFixture(t);
+  const left = nextParticipantLeft(alice);
+  const error = new Promise<Parameters<ServerEvents['webrtc:error']>[0]>(
+    resolve => bob.once('webrtc:error', resolve),
+  );
+  revoked.add('bob');
+  bob.emit('webrtc:media-state', { roomId: roomA, cameraEnabled: true, micEnabled: false });
+  assert.deepEqual(await error, { code: 'FORBIDDEN', message: 'Acceso a la sala denegado' });
+  assert.equal((await left).peerId, bob.id);
+  assert.ok(bob.connected);
+});
+
+test('WebRTC limpia tras un fallo del observador y descarta callbacks antiguos', webRtcOptions, async t => {
+  const { alice, observerErrors, listeners } = await mediaFixture(t, true);
+  const fail = observerErrors.get(`rooms/${roomA}`)!;
+  const left = nextParticipantLeft(alice);
+  fail(new Error('detalle privado'));
+  await left;
+  assert.equal(listeners.size, 0);
+  await joinStudy(alice);
+  await joinMedia(alice);
+  fail(new Error('callback obsoleto'));
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+});
+
+for (const interruption of ['reingreso', 'expulsión', 'desconexión'] as const) {
+  test(`WebRTC descarta una oferta pendiente durante ${interruption} del destino`, webRtcOptions, async t => {
+    const { alice, bob, tokenChecks, documents, publishRoom } = await mediaFixture(t, true);
+    const entered = gate();
+    const resume = gate();
+    t.after(() => resume.resolve());
+    tokenChecks.set('alice', () => {
+      entered.resolve();
+      return resume.promise;
+    });
+    let relayed = false;
+    bob.on('webrtc:offer', () => { relayed = true; });
+    const pending = alice.timeout(3000).emitWithAck('webrtc:offer', {
+      roomId: roomA, targetPeerId: bob.id, description: offer,
+    });
+    await entered.promise;
+    const left = nextParticipantLeft(alice);
+    if (interruption === 'reingreso') {
+      assert.equal((await bob.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+      await joinMedia(bob);
+    } else if (interruption === 'expulsión') {
+      documents.get(`rooms/${roomA}`)!.participantUids = [];
+      publishRoom(roomA);
+    } else {
+      bob.disconnect();
+    }
+    await left;
+    resume.resolve();
+    const result = await pending;
+    assert.equal(!result.ok && result.error.code, 'INVALID_TARGET');
+    if (interruption === 'reingreso') await joinMedia(bob);
+    assert.equal(relayed, false);
+  });
+}
+
+test('WebRTC limita la cola bajo carga y permite salir y seguir usando chat', webRtcOptions, async t => {
+  const { alice, bob, tokenChecks } = await mediaFixture(t);
+  const resume = gate();
+  t.after(() => resume.resolve());
+  tokenChecks.set('alice', () => resume.promise);
+  const requests = Array.from({ length: 129 }, () => alice.timeout(3000).emitWithAck(
+    'webrtc:ice-candidate', { roomId: roomA, targetPeerId: bob.id, candidate: null },
+  ));
+  const overLimit = await requests[128];
+  assert.equal(!overLimit.ok && overLimit.error.code, 'MEDIA_LIMIT');
+  resume.resolve();
+  assert.ok((await Promise.all(requests.slice(0, 128))).every(result => result.ok));
+  assert.equal((await alice.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+});
+
+test('WebRTC cierra sockets HTTP y observadores con sesiones activas', webRtcOptions, async t => {
+  const { alice, bob, listeners, observerErrors, close, url } = await mediaFixture(t, true);
+  const disconnected = [alice, bob].map(socket => new Promise<void>(
+    resolve => socket.once('disconnect', () => resolve()),
+  ));
+  await Promise.all([close(), close(), ...disconnected]);
+  assert.equal(listeners.size, 0);
+  assert.equal(observerErrors.size, 0);
+  await assert.rejects(fetch(`${url}/health`));
+});
+
+test('WebRTC no aplica estados encolados a una nueva sesión del mismo peer', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const leave = bob.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA });
+  const rejoin = joinMedia(bob);
+  const staleState = bob.timeout(1000).emitWithAck('webrtc:media-state', {
+    roomId: roomA, cameraEnabled: true, micEnabled: true,
+  });
+  assert.equal((await leave).ok, true);
+  await rejoin;
+  const result = await staleState;
+  assert.equal(!result.ok && result.error.code, 'MEDIA_NOT_JOINED');
+  const snapshot = await joinMedia(alice);
+  const participant = snapshot.participants.find(item => item.peerId === bob.id);
+  assert.equal(participant?.cameraEnabled, false);
+  assert.equal(participant?.micEnabled, false);
+});
+
+test('WebRTC cierra aunque una verificación de señalización siga pendiente', webRtcOptions, async t => {
+  const { alice, bob, tokenChecks, close } = await mediaFixture(t);
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('alice', () => {
+    entered.resolve();
+    return resume.promise;
+  });
+  alice.emit('webrtc:offer', { roomId: roomA, targetPeerId: bob.id, description: offer });
+  await entered.promise;
+  const disconnected = new Promise<void>(resolve => alice.once('disconnect', () => resolve()));
+  await Promise.all([close(), disconnected]);
+  resume.resolve();
+  assert.equal(alice.connected, false);
+});
+
+for (const leaveEvent of ['webrtc:leave', 'room:leave'] as const) {
+  test(`WebRTC cancela la cola al procesar ${leaveEvent} antes de resolver Firebase`, webRtcOptions, async t => {
+    const { alice, bob, tokenChecks } = await mediaFixture(t);
+    const entered = gate();
+    const resume = gate();
+    t.after(resume.resolve);
+    tokenChecks.set('alice', async () => {
+      tokenChecks.delete('alice');
+      entered.resolve();
+      await resume.promise;
+      throw new Error('denegación tardía');
+    });
+    const signal = () => alice.timeout(1000).emitWithAck('webrtc:offer', {
+      roomId: roomA, targetPeerId: bob.id, description: offer,
+    });
+    let relays = 0;
+    let departures = 0;
+    bob.on('webrtc:offer', () => relays++);
+    bob.on('webrtc:participant-left', () => departures++);
+    const blocked = signal();
+    await entered.promise;
+    const queued = Array.from({ length: 16 }, signal);
+    const chat = () => alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' });
+    assert.equal((await chat()).ok, true);
+    const left = nextParticipantLeft(bob);
+    assert.equal((await alice.timeout(1000).emitWithAck(leaveEvent, { roomId: roomA })).ok, true);
+    assert.equal((await left).peerId, alice.id);
+    for (const result of await Promise.all([blocked, ...queued])) {
+      assert.equal(!result.ok && result.error.code, 'MEDIA_NOT_JOINED');
+    }
+    if (leaveEvent === 'room:leave') {
+      const outside = await chat();
+      assert.equal(!outside.ok && outside.error.code, 'NOT_JOINED');
+      await joinStudy(alice);
+    }
+    await joinMedia(alice);
+    resume.resolve();
+    assert.equal((await chat()).ok, true);
+    assert.equal((await joinMedia(bob)).participants.length, 2);
+    assert.equal(departures, 1);
+    assert.equal(relays, 0);
+  });
+}
+
+test('WebRTC cancela un ingreso pendiente al salir de study y conserva el nuevo ingreso', webRtcOptions, async t => {
+  const { connect, tokenChecks } = await setup(t);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('alice', async () => {
+    tokenChecks.delete('alice');
+    entered.resolve();
+    await resume.promise;
+  });
+  const oldJoin = alice.timeout(1000).emitWithAck('webrtc:join', { roomId: roomA });
+  await entered.promise;
+  assert.equal((await alice.timeout(1000).emitWithAck('room:leave', { roomId: roomA })).ok, true);
+  const result = await oldJoin;
+  assert.equal(!result.ok && result.error.code, 'NOT_JOINED');
+  await joinStudy(alice);
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+  resume.resolve();
+  assert.equal((await joinMedia(alice)).participants.length, 1);
+});
+
+test('WebRTC descarta una denegación tardía de leave tras un reingreso', webRtcOptions, async t => {
+  const { alice, bob, tokenChecks } = await mediaFixture(t);
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('alice', async () => {
+    tokenChecks.delete('alice');
+    entered.resolve();
+    await resume.promise;
+    throw new Error('denegación tardía');
+  });
+  const left = nextParticipantLeft(bob);
+  const pending = alice.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA });
+  await entered.promise;
+  assert.equal((await left).peerId, alice.id);
+  assert.equal((await joinMedia(alice)).participants.length, 2);
+  assert.equal((await pending).ok, true);
+  resume.resolve();
+  assert.equal((await joinMedia(bob)).participants.length, 2);
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+});
+
+test('WebRTC cancela una verificación del destinatario al sustituir su sesión', webRtcOptions, async t => {
+  const { alice, bob, tokenChecks } = await mediaFixture(t);
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('bob', async () => {
+    tokenChecks.delete('bob');
+    entered.resolve();
+    await resume.promise;
+    throw new Error('denegación tardía');
+  });
+  const pending = alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  });
+  await entered.promise;
+  assert.equal((await bob.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+  const result = await pending;
+  assert.equal(!result.ok && result.error.code, 'INVALID_TARGET');
+  await joinMedia(bob);
+  resume.resolve();
+  assert.equal((await joinMedia(alice)).participants.length, 2);
+  assert.equal((await bob.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+});
+
+test('WebRTC conserva los cupos de verificaciones subyacentes después de cancelar o vencer', { timeout: 8000 }, async t => {
+  const resume = gate();
+  t.after(resume.resolve);
+  let identityChecks = 0;
+  let membershipChecks = 0;
+  const peer = () => ({
+    data: {
+      uid: 'alice',
+      async revalidate() {
+        identityChecks++;
+        await resume.promise;
+        return true;
+      },
+    },
+  });
+  const access = createMediaAccess({
+    async canAccess() {
+      membershipChecks++;
+      return true;
+    },
+  });
+  const socket = peer();
+  const controller = new AbortController();
+  const cancelled = access(socket, roomA, [controller.signal], () => true);
+  controller.abort();
+  assert.equal(await cancelled, 'unavailable');
+  const timedOut = Array.from({ length: 3 }, () => access(socket, roomA, [], () => true));
+  assert.deepEqual(await Promise.all(timedOut), Array(3).fill('unavailable'));
+  assert.equal(await access(socket, roomA, [], () => true), 'unavailable');
+  assert.equal(identityChecks, 4);
+  const others = Array.from({ length: 60 }, () => access(peer(), roomA, [], () => true));
+  assert.equal(await access(peer(), roomA, [], () => true), 'unavailable');
+  assert.equal(identityChecks, 64);
+  resume.resolve();
+  assert.ok((await Promise.all(others)).every(result => result === 'allowed'));
+  assert.equal(membershipChecks, 60);
+  assert.equal(await access(socket, roomA, [], () => true), 'allowed');
+  assert.equal(membershipChecks, 61);
+});
+
+test('WebRTC aplica una revocación solo a las membresías que seguían vigentes al verificar', webRtcOptions, async t => {
+  const { alice, bob, documents, tokenChecks } = await mediaFixture(t);
+  documents.get(`rooms/${roomB}`)!.participantUids = ['alice'];
+  await joinStudy(alice, roomB);
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('alice', async () => {
+    tokenChecks.delete('alice');
+    entered.resolve();
+    await resume.promise;
+    throw new Error('denegación tardía');
+  });
+  const left = nextParticipantLeft(bob);
+  const pending = alice.timeout(1000).emitWithAck('webrtc:media-state', {
+    roomId: roomA, cameraEnabled: true, micEnabled: true,
+  });
+  await entered.promise;
+  assert.equal((await alice.timeout(1000).emitWithAck('room:leave', { roomId: roomB })).ok, true);
+  await joinStudy(alice, roomB);
+  resume.resolve();
+  const result = await pending;
+  assert.equal(!result.ok && result.error.code, 'FORBIDDEN');
+  assert.equal((await left).peerId, alice.id);
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', {
+    roomId: roomB, content: 'La nueva conexión a study sigue vigente',
+  })).ok, true);
+});
+
+const issueTestIce = createIceConfig({
+  stunUrls: ['stun:ice.example.test'],
+  turn: { urls: ['turn:ice.example.test'], secret: 'solo-ficticio', ttlSeconds: 3600 },
+}, () => 1_700_000_000_000);
+
+test('ICE config autoriza desde study antes de media y usa el UID autenticado', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA, uid: 'bob' });
+  assert.deepEqual(result, { ok: true, data: issueTestIce(roomA, 'alice') });
+  assert.ok(!JSON.stringify(result).includes('solo-ficticio'));
+});
+
+test('ICE config rechaza ID inválido y solicitudes sin study de miembros y ajenos', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  for (const uid of ['alice', 'carol']) {
+    const client = await connect(uid);
+    const absent = await client.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!absent.ok && absent.error.code, 'NOT_JOINED');
+    const invalid = await client.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: '/users/alice' });
+    assert.equal(!invalid.ok && invalid.error.code, 'INVALID_ROOM');
+  }
+});
+
+for (const denial of ['membresía', 'token'] as const) {
+  test(`ICE config deniega acceso tras perder ${denial}`, webRtcOptions, async t => {
+    const { connect, documents, revoked } = await setup(t, false, false, issueTestIce);
+    const bob = await connect('bob');
+    await joinStudy(bob);
+    if (denial === 'token') revoked.add('bob');
+    else documents.get(`rooms/${roomA}`)!.participantUids = [];
+    const result = await bob.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!result.ok && result.error.code, 'FORBIDDEN');
+  });
+}
+
+test('ICE ausente emite error seguro y conserva chat y señalización anteriores', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  assert.deepEqual(result, { ok: false, error: {
+    code: 'ICE_NOT_CONFIGURED', message: 'El servicio no tiene servidores ICE configurados',
+  } });
+  const error = new Promise<Parameters<ServerEvents['webrtc:error']>[0]>(
+    resolve => alice.once('webrtc:error', resolve),
+  );
+  alice.emit('webrtc:ice-config', { roomId: roomA });
+  assert.equal((await error).code, 'ICE_NOT_CONFIGURED');
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+  const received = new Promise(resolve => bob.once('webrtc:offer', resolve));
+  assert.deepEqual(await alice.timeout(1000).emitWithAck('webrtc:offer', {
+    roomId: roomA, targetPeerId: bob.id, description: offer,
+  }), { ok: true, data: { roomId: roomA } });
+  assert.deepEqual(await received, { roomId: roomA, fromPeerId: alice.id, fromUid: 'alice', description: offer });
+});
+
+test('ICE config limita ráfaga por socket', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, issueTestIce);
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA })).ok, true);
+  }
+  const denied = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  assert.equal(!denied.ok && denied.error.code, 'MEDIA_LIMIT');
+});
+
+for (const interruption of ['salida', 'desconexión'] as const) {
+  test(`ICE config descarta una verificación pendiente tras ${interruption}`, webRtcOptions, async t => {
+    let issued = 0;
+    const { connect, tokenChecks } = await setup(t, false, false, (roomId, uid) => {
+      issued++;
+      return issueTestIce(roomId, uid);
+    });
+    const alice = await connect('alice');
+    await joinStudy(alice);
+    const entered = gate();
+    const resume = gate();
+    t.after(resume.resolve);
+    tokenChecks.set('alice', async () => {
+      tokenChecks.delete('alice');
+      entered.resolve();
+      await resume.promise;
+    });
+    const pending = alice.timeout(1500).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    await entered.promise;
+    const second = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    assert.equal(!second.ok && second.error.code, 'MEDIA_LIMIT');
+    assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+    if (interruption === 'salida') {
+      assert.equal((await alice.timeout(1000).emitWithAck('room:leave', { roomId: roomA })).ok, true);
+      const result = await pending;
+      assert.equal(!result.ok && result.error.code, 'NOT_JOINED');
+    } else {
+      const rejected = assert.rejects(pending);
+      alice.disconnect();
+      await rejected;
+      await connection(alice);
+    }
+    await joinStudy(alice);
+    assert.equal((await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA })).ok, true);
+    resume.resolve();
+    await joinStudy(alice);
+    assert.equal(issued, 1);
+  });
+}

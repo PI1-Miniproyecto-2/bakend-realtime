@@ -1,0 +1,12 @@
+services:
+  realtime:
+    user: "${REALTIME_ADC_UID:?Indica el UID local no root}:${REALTIME_ADC_GID:?Indica el GID local}"
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-adc.json
+    volumes:
+      - type: bind
+        source: "${REALTIME_ADC_FILE:?Indica la ruta absoluta al ADC externo}"
+        target: /run/secrets/firebase-adc.json
+        read_only: true
+        bind:
+          create_host_path: false

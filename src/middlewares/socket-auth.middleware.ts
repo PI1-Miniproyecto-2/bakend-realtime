@@ -10,9 +10,11 @@ export function socketAuth(verifyToken: TokenVerifier, hasCompleteProfile: Compl
   return async (socket: RealtimeSocket, next: (error?: Error) => void) => {
     const token: unknown = socket.handshake.auth.token;
 
-    async function verifyIdentity() {
+    async function verifyIdentity(signal?: AbortSignal) {
+      signal?.throwIfAborted();
       if (typeof token !== 'string' || !token.trim()) throw new Error('Token requerido');
       const { uid, firebase } = await verifyToken(token);
+      signal?.throwIfAborted();
       if (!uid || uid.includes('/') || firebase.tenant !== undefined ||
           !['password', 'google.com'].includes(firebase.sign_in_provider) ||
           !(await hasCompleteProfile(uid))) throw new Error('Identidad no autorizada');
@@ -22,9 +24,9 @@ export function socketAuth(verifyToken: TokenVerifier, hasCompleteProfile: Compl
     try {
       const uid = await verifyIdentity();
       socket.data.uid = uid;
-      socket.data.revalidate = async () => {
+      socket.data.revalidate = async signal => {
         try {
-          return await verifyIdentity() === uid;
+          return await verifyIdentity(signal) === uid;
         } catch {
           return false;
         }
