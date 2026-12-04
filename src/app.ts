@@ -7,6 +7,9 @@ import { denyRoomAccess, type RoomAuthorizer } from './services/room.service';
 import type { RealtimeServer } from './sockets/contracts';
 import { registerRoomHandlers } from './sockets/room.handlers';
 import type { Firestore } from 'firebase-admin/firestore';
+import { registerWebrtcHandlers } from './sockets/webrtc.handlers';
+import { createMediaAccess } from './services/media-access.service';
+import { createMediaSessions } from './services/media-session.service';
 import { registerRoomEvents } from './services/room-events.service';
 
 interface AppOptions {
@@ -33,25 +36,36 @@ export function createApp(options: AppOptions) {
     },
     maxHttpBufferSize: 32 * 1024,
   });
+  const media = createMediaSessions(io);
+  const authorizer = options.authorizer ?? denyRoomAccess;
+  const access = createMediaAccess(authorizer);
   const closeRoomEvents = options.firestore
   ? registerRoomEvents(io, options.firestore)
   : () => {};
   const sessions = new Set<() => Promise<void>>();
   io.use(socketAuth(options.verifyToken, options.hasCompleteProfile));
   io.on('connection', socket => {
-    const drain = registerRoomHandlers(io, socket, options.authorizer ?? denyRoomAccess, options.messages);
+    const drainRoom = registerRoomHandlers(io, socket, authorizer, options.messages);
+    const drainMedia = registerWebrtcHandlers(io, socket, access, media);
+    const drain = async () => { await Promise.all([drainRoom(), drainMedia()]); };
     sessions.add(drain);
     socket.on('disconnect', () => {
       void drain().finally(() => sessions.delete(drain));
     });
   });
 
+  let shutdown: Promise<void> | undefined;
   return {
     http,
-    async close() {
-      closeRoomEvents();
-      await io.close();
-      await Promise.all([...sessions].map(drain => drain()));
+    close() {
+      return shutdown ??= close();
     },
   };
+
+  async function close() {
+    closeRoomEvents();
+    media.close();
+    await io.close();
+    await Promise.all([...sessions].map(drain => drain()));
+  }
 }
