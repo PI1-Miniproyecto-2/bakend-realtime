@@ -69,11 +69,16 @@ export function registerWebrtcHandlers(
     else socket.emit('webrtc:error', error);
   }
 
-  async function reply<T>(ack: Reply<T> | undefined, operation: () => Promise<T>) {
+  async function reply<T>(
+    ack: Reply<T> | undefined, operation: () => Promise<T>, beforeAck?: () => void,
+  ) {
     if (lifetime.signal.aborted) return;
     try {
       const data = await operation();
-      if (socket.connected && typeof ack === 'function') ack({ ok: true, data });
+      if (socket.connected && typeof ack === 'function') {
+        beforeAck?.();
+        ack({ ok: true, data });
+      }
     } catch (cause) {
       fail(ack, cause);
     }
@@ -149,16 +154,27 @@ export function registerWebrtcHandlers(
     }
     iceTokens--;
     pendingIceConfig = true;
+    let current: (() => boolean) | undefined;
     void reply(ack, async () => {
       const roomId = roomIdFrom(payload);
       const study = media.study(roomId, socket);
       if (!study) throw new RoomError('NOT_JOINED');
-      const current = () => !lifetime.signal.aborted && media.study(roomId, socket) === study;
+      current = () => !lifetime.signal.aborted && media.study(roomId, socket) === study;
       await requireAccess(roomId, study.controller.signal, current, 'NOT_JOINED');
       if (!current()) throw new RoomError('NOT_JOINED');
-      const config = issueIceConfig?.(roomId, socket.data.uid);
+      const issued = issueIceConfig?.(roomId, socket.data.uid, study.controller.signal);
+      const config = issued instanceof Promise
+        ? await issued.catch(() => {
+          throw new RoomError(current?.() ? 'INTERNAL_ERROR' : 'NOT_JOINED');
+        })
+        : issued;
+      if (issued instanceof Promise) {
+        await requireAccess(roomId, study.controller.signal, current, 'NOT_JOINED');
+      }
       if (!config) throw new RoomError('ICE_NOT_CONFIGURED');
       return config;
+    }, () => {
+      if (!current?.()) throw new RoomError('NOT_JOINED');
     }).finally(() => { pendingIceConfig = false; });
   });
 

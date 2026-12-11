@@ -4,7 +4,8 @@
   "private": true,
   "engines": { "node": ">=20" },
   "scripts": {
-    "dev": "tsx watch src/server.ts",
+    "dev": "tsx watch src/server.ts --local-env=coturn",
+    "dev:cloudflare": "tsx src/server.ts --local-env=cloudflare",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",

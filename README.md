@@ -4,7 +4,7 @@ AulaPro usa un servidor HTTP de Node.js con Socket.IO para salas, presencia y ch
 
 ## Ejecución local
 
-Requiere Node.js 20 o superior. Ejecuta `npm ci`, copia `.env.example` a `.env` y configura el mismo proyecto Firebase que usan la API y el frontend. Firebase Admin utiliza Application Default Credentials (ADC). Si usas `GOOGLE_APPLICATION_CREDENTIALS`, indica la ruta de un archivo autorizado fuera del repositorio.
+Requiere Node.js 20 o superior. Ejecuta `npm ci` y usa `.env.example` como plantilla para el archivo privado de la modalidad elegida. Configura el mismo proyecto Firebase que usan la API y el frontend. Firebase Admin utiliza Application Default Credentials (ADC). Si usas `GOOGLE_APPLICATION_CREDENTIALS`, indica la ruta de un archivo autorizado fuera del repositorio.
 
 | Variable | Uso |
 | --- | --- |
@@ -14,13 +14,22 @@ Requiere Node.js 20 o superior. Ejecuta `npm ci`, copia `.env.example` a `.env` 
 | `FIREBASE_PROJECT_ID` | ID obligatorio del proyecto. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Ruta opcional a un archivo externo compatible con ADC. |
 | `STUN_URLS` | URLs opcionales `stun:` o `stuns:`, separadas por comas. |
+| `TURN_PROVIDER` | `coturn` (predeterminado) o `cloudflare`. |
+| `CLOUDFLARE_TURN_KEY_ID` | ID de la clave, obligatorio para Cloudflare. |
+| `CLOUDFLARE_TURN_KEY_SECRET` | Secreto privado, obligatorio para Cloudflare. |
 | `TURN_URLS` | URLs opcionales `turn:` o `turns:`, separadas por comas. |
-| `TURN_SHARED_SECRET` | Secreto del backend compartido con Coturn, obligatorio cuando se configura TURN. |
-| `TURN_TTL_SECONDS` | Vigencia de TURN REST, de 60 a 86400 segundos. Valor predeterminado 3600. |
+| `TURN_SHARED_SECRET` | Secreto del backend compartido con Coturn, obligatorio junto con `TURN_URLS` para Coturn. |
+| `TURN_TTL_SECONDS` | Vigencia de credenciales TURN, de 60 a 86400 segundos. Valor predeterminado 3600. |
 | `HOST_PORT` | Puerto publicado por Compose en `127.0.0.1`. Predeterminado `3001`. |
 
-- `npm run dev` inicia el servicio en modo observación.
-- `npm run build && npm start` compila TypeScript y ejecuta `dist/server.js`.
+| Comando | Configuración |
+| --- | --- |
+| `npm run dev` | Lee `.env` para Coturn y reinicia al editar el código. |
+| `npm run dev:cloudflare` | Lee `.env.local`. Requiere `TURN_PROVIDER=cloudflare` y la clave TURN. Si el archivo falta o la configuración es inválida, termina con código 1. |
+| `npm run build && npm start` | Compila y arranca con variables del proceso, como las que inyecta Render. |
+
+En ambas modalidades locales, STUN y TURN se leen íntegramente del archivo seleccionado. Para las demás variables tiene prioridad el entorno del proceso. Git y Docker excluyen los archivos privados de entorno. `.env.example` es la plantilla pública del repositorio.
+
 - `npm run typecheck` verifica el servicio y las pruebas. `npm test` usa sockets locales y dobles de Firebase.
 - `GET /health` devuelve HTTP 200 y `{"status":"ok"}`. Comprueba la respuesta HTTP del proceso. SIGTERM y SIGINT cierran Socket.IO y el servidor HTTP, esperan las operaciones en curso y liberan Firebase.
 
@@ -34,6 +43,10 @@ docker compose --env-file .env.example build
 La imagen usa Node.js 22 y el usuario `node`. Compose publica Realtime en `127.0.0.1` y usa el healthcheck HTTP del Dockerfile. Para usar Firebase desde Docker, proporciona ADC en tiempo de ejecución. El archivo complementario `docker-compose.adc.yml` permite montar un ADC externo en solo lectura con el UID local. La configuración de despliegue puede usar la identidad ADC de la plataforma.
 
 En el navegador, solicita `webrtc:ice-config` después del ack de `room:join` y antes de crear los `RTCPeerConnection`. Chat y salas pueden operar con la configuración ICE vacía. El evento responde con `ICE_NOT_CONFIGURED` en ese caso. Consulta el [contrato WebRTC](docs/TS-03-contrato-webrtc.md) y la [guía de configuración ICE y Docker](docs/TS-03-configuracion-ice-docker.md).
+
+Con `TURN_PROVIDER=cloudflare`, deja vacíos `TURN_URLS` y `TURN_SHARED_SECRET`. Consulta la [configuración de Cloudflare TURN](docs/TS-03-cloudflare-configuracion.md).
+
+QA dio GO funcional a la integración local de Cloudflare TURN el 11 de diciembre de 2026 y GO para revisión por pares y preparación del despliegue. Se aprobaron 100/100 pruebas automatizadas, 8/8 de integración real, 14/14 simulaciones de QA y 6/6 pruebas de retransmisión por DataChannel en un solo navegador. Queda pendiente verificar Cloudflare en el servicio Render de producción, validar videollamadas reales entre dispositivos y redes diferentes y obtener la aceptación del equipo sobre la deuda de seguridad. Consulta el [informe QA de TS-03](docs/TS-03-cloudflare-informe-QA.md).
 
 ## Preparación para Render
 

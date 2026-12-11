@@ -1,7 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { IceEnv } from '../config/ice';
 
-interface IceServer {
+export interface IceServer {
   urls: string[];
   username?: string;
   credential?: string;
@@ -13,10 +13,12 @@ export interface IceConfig {
   expiresAt: number | null;
 }
 
-export type IssueIceConfig = (roomId: string, uid: string) => IceConfig | undefined;
+export type IssueIceConfig = (
+  roomId: string, uid: string, signal: AbortSignal,
+) => IceConfig | undefined | Promise<IceConfig | undefined>;
 
-export function createIceConfig({ stunUrls, turn }: IceEnv, now = Date.now): IssueIceConfig {
-  return (roomId, uid) => {
+export function createIceConfig({ stunUrls, turn }: Pick<IceEnv, 'stunUrls' | 'turn'>, now = Date.now) {
+  return (roomId: string, uid: string): IceConfig | undefined => {
     if (!stunUrls.length && !turn) return;
 
     const iceServers: IceServer[] = [];
