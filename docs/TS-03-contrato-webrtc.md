@@ -60,7 +60,9 @@ Envía `webrtc:ice-config` con `{"roomId":"Abcdefghij0123456789"}` después del 
 
 Cuando hay TURN, su elemento contiene `urls`, `username` y `credential`. `expiresAt` contiene la expiración Unix en segundos. Cuando hay STUN y TURN se devuelven en elementos separados. `username` y `credential` solo aparecen en el elemento TURN.
 
-La solicitud tiene una ráfaga de cuatro por socket, recupera un cupo cada diez segundos y admite una solicitud activa por socket. Ante exceso devuelve `MEDIA_LIMIT`. La verificación comparte los cupos subyacentes del servicio multimedia y tiene un plazo de cinco segundos. La solicitud se procesa fuera de las colas de chat y señalización.
+Con Cloudflare, `expiresAt` se calcula desde el inicio del POST más el TTL solicitado. El servidor vuelve a comprobar el token, el perfil y la membresía tras obtener las credenciales, y confirma que sigue vigente la misma entrada a study antes de responder. La salida o desconexión cancela la entrega pendiente. Una credencial ya entregada puede seguir vigente hasta su expiración. [Configuración de Cloudflare TURN](TS-03-cloudflare-configuracion.md)
+
+La solicitud tiene una ráfaga de cuatro por socket, recupera un cupo cada diez segundos y admite una solicitud activa por socket. Ante exceso devuelve `MEDIA_LIMIT`. La verificación comparte los cupos subyacentes del servicio multimedia y tiene un plazo de cinco segundos. La solicitud se procesa fuera de las colas de chat y señalización. Cloudflare tiene un plazo HTTP adicional de cinco segundos y admite hasta 16 operaciones HTTP activas por instancia. El cupo se conserva hasta que termine la operación, aunque se haya cancelado la entrega.
 
 ## Servidor → cliente
 
@@ -109,7 +111,7 @@ Ejemplo de ICE enviado al servidor y error con callback:
 | `INVALID_ICE` | Forma o campos de ICE inválidos. |
 | `INVALID_MEDIA_STATE` | Cámara o micrófono con un valor distinto de un booleano. |
 | `MEDIA_LIMIT` | Se agotó la capacidad de ráfaga, frecuencia o cola de esa conexión. |
-| `INTERNAL_ERROR` | Fallo inesperado o verificación del remitente sin cupo o sin respuesta dentro de cinco segundos. |
+| `INTERNAL_ERROR` | Fallo inesperado, verificación del remitente sin cupo o vencida, o error, saturación o timeout del proveedor TURN. |
 
 Un candidato ICE ordinario empieza con `candidate:`, ocupa hasta 4096 bytes y requiere `sdpMid` no vacío o `sdpMLineIndex` entre 0 y 65535. Los campos de texto opcionales admiten hasta 256 unidades UTF-16. `null` y un objeto con `candidate: ""` representan el fin de candidatos. Los campos opcionales que se omiten conservan esa forma en el reenvío.
 

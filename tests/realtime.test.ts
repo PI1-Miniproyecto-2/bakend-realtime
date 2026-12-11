@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test';
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { io, type Socket } from 'socket.io-client';
 import { createMediaAccess } from '../src/services/media-access.service';
+import { createCloudflareIceConfig } from '../src/services/cloudflare-turn.service';
 import { createIceConfig, type IssueIceConfig } from '../src/services/ice-config.service';
 import { createApp } from '../src/app';
 import type { Message } from '../src/models/message';
@@ -1848,5 +1849,114 @@ for (const interruption of ['salida', 'desconexión'] as const) {
     resume.resolve();
     await joinStudy(alice);
     assert.equal(issued, 1);
+  });
+}
+
+const cloudflareIceServers = [{
+  urls: ['turn:turn.cloudflare.com:3478?transport=udp'],
+  username: 'mock-cloudflare-user',
+  credential: 'mock-cloudflare-credential',
+}];
+
+function mockCloudflare(request: typeof fetch) {
+  return createCloudflareIceConfig({
+    stunUrls: [],
+    cloudflare: { keyId: 'mock-key', secret: 'mock-bearer-secret', ttlSeconds: 120 },
+  }, { request, now: () => 1_700_000_000_000 });
+}
+
+test('Cloudflare exige room:join y autorización antes del POST', webRtcOptions, async t => {
+  let calls = 0;
+  const issuer = mockCloudflare(async () => {
+    calls++;
+    return Response.json({ iceServers: cloudflareIceServers });
+  });
+  const { connect, documents } = await setup(t, false, false, issuer);
+  const bob = await connect('bob');
+  const issue = () => bob.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  const beforeJoin = await issue();
+  assert.equal(!beforeJoin.ok && beforeJoin.error.code, 'NOT_JOINED');
+  await joinStudy(bob);
+  documents.get(`rooms/${roomA}`)!.participantUids = [];
+  const denied = await issue();
+  assert.equal(!denied.ok && denied.error.code, 'FORBIDDEN');
+  assert.equal(calls, 0);
+});
+
+test('Cloudflare conserva el ack ICE y permite chat mientras el POST está pendiente', webRtcOptions, async t => {
+  const entered = gate();
+  const resume = gate();
+  t.after(resume.resolve);
+  const { connect } = await setup(t, false, false, mockCloudflare(async () => {
+    entered.resolve();
+    await resume.promise;
+    return Response.json({ iceServers: cloudflareIceServers });
+  }));
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const issue = () => alice.timeout(1500).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  const pending = issue();
+  await entered.promise;
+  const concurrent = await issue();
+  assert.equal(!concurrent.ok && concurrent.error.code, 'MEDIA_LIMIT');
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+  resume.resolve();
+  assert.deepEqual(await pending, { ok: true, data: {
+    roomId: roomA, iceServers: cloudflareIceServers, expiresAt: 1_700_000_120,
+  } });
+});
+
+test('Cloudflare comunica errores del proveedor sin exponer el secreto', webRtcOptions, async t => {
+  const { connect } = await setup(t, false, false, mockCloudflare(async () =>
+    new Response('mock-bearer-secret', { status: 401 }),
+  ));
+  const alice = await connect('alice');
+  await joinStudy(alice);
+  const result = await alice.timeout(1000).emitWithAck('webrtc:ice-config', { roomId: roomA });
+  assert.equal(!result.ok && result.error.code, 'INTERNAL_ERROR');
+  assert.ok(!JSON.stringify(result).includes('mock-bearer-secret'));
+});
+
+for (const interruption of ['membresía', 'revocación', 'desconexión', 'salida y reingreso'] as const) {
+  test(`Cloudflare descarta credenciales pendientes tras ${interruption}`, webRtcOptions, async t => {
+    const entered = gate();
+    const resume = gate();
+    t.after(resume.resolve);
+    let providerSignal: AbortSignal | null | undefined;
+    let calls = 0;
+    const issuer = mockCloudflare(async (_url, options) => {
+      if (++calls === 1) {
+        providerSignal = options?.signal;
+        entered.resolve();
+        await resume.promise;
+      }
+      return Response.json({ iceServers: cloudflareIceServers });
+    });
+    const { connect, documents, revoked } = await setup(t, false, false, issuer);
+    const bob = await connect('bob');
+    await joinStudy(bob);
+    const issue = () => bob.timeout(1500).emitWithAck('webrtc:ice-config', { roomId: roomA });
+    const pending = issue();
+    await entered.promise;
+    if (interruption === 'desconexión') {
+      const rejected = assert.rejects(pending);
+      const aborted = new Promise<void>(resolve => providerSignal?.addEventListener('abort', () => resolve(), { once: true }));
+      bob.disconnect();
+      await Promise.all([rejected, aborted]);
+    } else if (interruption === 'salida y reingreso') {
+      assert.equal((await bob.timeout(1000).emitWithAck('room:leave', { roomId: roomA })).ok, true);
+      await joinStudy(bob);
+      assert.equal(providerSignal?.aborted, true);
+      const result = await pending;
+      assert.equal(!result.ok && result.error.code, 'NOT_JOINED');
+      assert.equal((await issue()).ok, true);
+    } else {
+      if (interruption === 'revocación') revoked.add('bob');
+      else documents.get(`rooms/${roomA}`)!.participantUids = [];
+      resume.resolve();
+      const result = await pending;
+      assert.equal(!result.ok && result.error.code, 'FORBIDDEN');
+    }
+    resume.resolve();
   });
 }

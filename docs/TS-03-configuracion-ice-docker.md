@@ -2,6 +2,8 @@
 
 STUN ayuda al navegador a descubrir una dirección pública candidata. TURN retransmite tráfico cuando la conexión directa falla. STUN por sí solo puede fallar con NAT o cortafuegos restrictivos. Una llamada Mesh mantiene una conexión por cada otro participante y aumenta el consumo de subida en cada navegador. TURN agrega consumo de ancho de banda del servidor de retransmisión.
 
+Esta guía describe la configuración heredada y Coturn. Para el proveedor administrado consulta la [configuración de Cloudflare TURN](TS-03-cloudflare-configuracion.md).
+
 ## Variables y arranque
 
 | Variable | Configuración |
