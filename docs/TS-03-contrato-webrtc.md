@@ -130,3 +130,56 @@ Las señales dirigidas exigen que ambos sockets pertenezcan a study y media en l
 El servicio utiliza el adaptador en memoria de una sola instancia. La malla exige una conexión y capacidad de subida por cada otro participante. La revocación de token o perfil se detecta al revalidar operaciones, incluidas señales dirigidas a un peer. Los cambios de sala y membresía se observan en Firestore. Los resultados de una lectura de permisos reflejan el instante de esa lectura. Una salida, desconexión o timeout libera la espera de la verificación multimedia. Una llamada al SDK ya iniciada puede seguir activa y conserva su cupo hasta que termine. El servidor ignora su resultado si la sesión cambió y evita iniciar la siguiente lectura si la comprobación ya fue cancelada. Si Firebase sigue sin responder, puede agotarse temporalmente la capacidad multimedia. Chat y sala mantienen sus propias comprobaciones de acceso.
 
 Las pruebas cubren señalización y configuración ICE con sockets locales y Firebase simulado. La asignación real en TURN y la transmisión de audio y video entre redes quedan pendientes. Consulta la [guía ICE y Docker](TS-03-configuracion-ice-docker.md).
+
+## US-13 · Controles de micrófono y cámara
+
+Después de recibir el ACK de `room:join` y de `webrtc:join`, el cliente puede emitir `webrtc:media-state` con `{roomId, cameraEnabled, micEnabled}`. Ambos estados son booleanos obligatorios y cada envío representa el estado completo. El servidor toma `uid` y `peerId` del socket autenticado e ignora los campos extra de identidad.
+
+El ACK exitoso es `{ok: true, data: {roomId}}`. En caso de error devuelve `{ok: false, error: {code, message}}`. Si el cliente omite el callback, recibe el mismo cuerpo de error en `webrtc:error`.
+
+| Código | Cuándo se devuelve |
+| --- | --- |
+| `INVALID_ROOM` | El identificador de sala no tiene el formato admitido. |
+| `INVALID_MEDIA_STATE` | Falta uno de los estados o su valor no es booleano. |
+| `MEDIA_NOT_JOINED` | La sesión multimedia no existe o dejó de ser la misma durante la operación. |
+| `FORBIDDEN` | Falló la revalidación de identidad o de acceso a la sala. |
+| `MEDIA_LIMIT` | Se alcanzó el límite de operaciones multimedia por socket. |
+| `INTERNAL_ERROR` | Fallo inesperado o comprobación de acceso indisponible. |
+
+Cada nueva sesión comienza con `cameraEnabled: false` y `micEnabled: false`. Tras aceptar un cambio, el servidor difunde `{roomId, peerId, uid, cameraEnabled, micEnabled}` en `webrtc:media-state` a todas las conexiones multimedia de esa sala, incluido el emisor. La cola multimedia conserva el orden de los cambios recibidos de un mismo socket. Los sockets conectados solo a estudio y los peers de otras salas quedan fuera de la difusión. Dos pestañas del mismo UID mantienen estados separados por `peerId`.
+
+Al ingresar tarde, usar `participants` del ACK de `webrtc:join` o de `webrtc:participants` para inicializar el listado con los estados actuales. Registrar los receptores antes del ingreso, sustituir el listado completo por sala en cada fotografía y aplicar cada cambio posterior al peer correspondiente. Eliminar al peer cuando llegue `webrtc:participant-left`. Repetir `webrtc:join` en la misma sesión devuelve el estado actual.
+
+Tras reconectar con un token válido, repetir `room:join`, obtener la configuración ICE según el flujo anterior y repetir `webrtc:join`. Reconstruir las conexiones por `peerId`, descartar los registros de la sesión anterior y volver a publicar el estado local. El peer nuevo empieza con ambos estados apagados hasta recibir esa publicación.
+
+El frontend controla las pistas locales y sus permisos. Debe publicar ambos valores a partir de pistas vigentes y habilitadas. Una pista ausente o terminada cuenta como apagada. El ACK confirma que el servidor guardó los metadatos. La captura y el envío del audio o video dependen del navegador.
+
+Ejemplo de publicación después de aplicar un control a la pista local.
+
+```ts
+const isEnabled = (track?: MediaStreamTrack) =>
+  track?.readyState === 'live' && track.enabled;
+
+const result = await socket.timeout(3000).emitWithAck('webrtc:media-state', {
+  roomId,
+  cameraEnabled: isEnabled(cameraTrack),
+  micEnabled: isEnabled(micTrack),
+});
+if (!result.ok) showMediaStateError(result.error);
+```
+
+Ejemplo de recepción con un listado por sala.
+
+```ts
+socket.on('webrtc:participants', ({ roomId, participants }) => {
+  replaceRoomParticipants(roomId, participants);
+});
+socket.on('webrtc:media-state', ({ roomId, peerId, cameraEnabled, micEnabled }) => {
+  updateParticipant(roomId, peerId, { cameraEnabled, micEnabled });
+});
+socket.on('webrtc:participant-left', ({ roomId, peerId }) => {
+  removeParticipant(roomId, peerId);
+});
+```
+
+Si vence el ACK, manejar el error de transporte y usar el listado de un nuevo `webrtc:join` en la sesión vigente para reconciliar el estado antes de decidir si se vuelve a publicar.
