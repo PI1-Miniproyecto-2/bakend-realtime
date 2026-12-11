@@ -1341,28 +1341,148 @@ test('WebRTC admite ingresos simultáneos, varias pestañas e ingreso idempotent
   assert.equal(joined.length, count);
 });
 
-test('WebRTC difunde estados válidos solo en media y los incorpora al listado', webRtcOptions, async t => {
+function nextMediaState(socket: Client) {
+  return new Promise<Parameters<ServerEvents['webrtc:media-state']>[0]>(
+    resolve => socket.once('webrtc:media-state', resolve),
+  );
+}
+
+test('US13-BE-02 a 06 y 15: controles independientes conservan estudio y llamada', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const departures: string[] = [];
+  bob.on('webrtc:participant-left', participant => departures.push(participant.peerId));
+
+  const states = [
+    { micEnabled: true, cameraEnabled: false },
+    { micEnabled: false, cameraEnabled: false },
+    { micEnabled: false, cameraEnabled: true },
+    { micEnabled: true, cameraEnabled: true },
+    { micEnabled: true, cameraEnabled: false },
+  ];
+
+  for (const state of states) {
+    const ownEvent = nextMediaState(alice);
+    const peerEvent = nextMediaState(bob);
+    const update = { roomId: roomA, ...state };
+    const expected = { ...update, peerId: alice.id, uid: 'alice' };
+
+    assert.deepEqual(await alice.timeout(1000).emitWithAck('webrtc:media-state', update),
+      { ok: true, data: { roomId: roomA } });
+    assert.deepEqual(await ownEvent, expected);
+    assert.deepEqual(await peerEvent, expected);
+
+    const list = await joinMedia(bob);
+    assert.deepEqual(list.participants.find(peer => peer.peerId === alice.id),
+      { ...state, peerId: alice.id, uid: 'alice' });
+  }
+
+  const chat = await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' });
+  assert.equal(chat.ok, true);
+  assert.deepEqual(departures, []);
+});
+
+test('US13-BE-07 y 13: un peer nuevo recibe los estados independientes de dos pestañas', webRtcOptions, async t => {
+  const { connect } = await setup(t);
+  const [alice, tab] = await Promise.all([connect('alice'), connect('alice')]);
+  for (const peer of [alice, tab]) {
+    await joinStudy(peer);
+    await joinMedia(peer);
+  }
+
+  const aliceState = { cameraEnabled: true, micEnabled: false };
+  const tabState = { cameraEnabled: false, micEnabled: true };
+  for (const [peer, observer, state] of [[alice, tab, aliceState], [tab, alice, tabState]] as const) {
+    const updated = nextMediaState(observer);
+    assert.deepEqual(await peer.timeout(1000).emitWithAck('webrtc:media-state', { roomId: roomA, ...state }),
+      { ok: true, data: { roomId: roomA } });
+    assert.deepEqual(await updated, { roomId: roomA, peerId: peer.id, uid: 'alice', ...state });
+  }
+
+  const bob = await connect('bob');
+  await joinStudy(bob);
+  const list = new Promise<Parameters<ServerEvents['webrtc:participants']>[0]>(
+    resolve => bob.once('webrtc:participants', resolve),
+  );
+  const participants = [
+    { peerId: alice.id, uid: 'alice', ...aliceState },
+    { peerId: tab.id, uid: 'alice', ...tabState },
+    { peerId: bob.id, uid: 'bob', cameraEnabled: false, micEnabled: false },
+  ];
+  assert.deepEqual(await joinMedia(bob), { roomId: roomA, peerId: bob.id, participants });
+  assert.deepEqual(await list, { roomId: roomA, participants });
+});
+
+test('US13-BE-08: la cola difunde cambios consecutivos en orden y conserva el último', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const states = [
+    { roomId: roomA, cameraEnabled: false, micEnabled: true },
+    { roomId: roomA, cameraEnabled: true, micEnabled: true },
+    { roomId: roomA, cameraEnabled: true, micEnabled: false },
+  ];
+  const updates: Parameters<ServerEvents['webrtc:media-state']>[0][] = [];
+  bob.on('webrtc:media-state', update => updates.push(update));
+
+  const acknowledgements = await Promise.all(states.map(state =>
+    alice.timeout(1000).emitWithAck('webrtc:media-state', state),
+  ));
+  assert.deepEqual(acknowledgements, states.map(() => ({ ok: true, data: { roomId: roomA } })));
+
+  // El ACK del listado en el mismo socket receptor llega después de las difusiones anteriores.
+  const list = await joinMedia(bob);
+  assert.deepEqual(updates, states.map(state => ({ ...state, peerId: alice.id, uid: 'alice' })));
+  const { cameraEnabled, micEnabled } = states[2];
+  assert.deepEqual(list.participants.find(peer => peer.peerId === alice.id),
+    { peerId: alice.id, uid: 'alice', cameraEnabled, micEnabled });
+});
+
+test('US13-BE-09, 10 y 12: WebRTC difunde solo en media y usa la identidad del socket', webRtcOptions, async t => {
   const { alice, bob, connect } = await mediaFixture(t);
   const tab = await connect('bob');
+  const carol = await connect('carol');
   await joinStudy(tab);
-  let leaked = false;
-  tab.on('webrtc:media-state', () => { leaked = true; });
-  const updated = new Promise<Parameters<ServerEvents['webrtc:media-state']>[0]>(
-    resolve => bob.once('webrtc:media-state', resolve),
-  );
+  await joinStudy(carol, roomB);
+  const otherRoomBefore = await joinMedia(carol, roomB);
+
+  const unexpected: Parameters<ServerEvents['webrtc:media-state']>[0][] = [];
+  tab.on('webrtc:media-state', update => unexpected.push(update));
+  carol.on('webrtc:media-state', update => unexpected.push(update));
   const update = { roomId: roomA, cameraEnabled: true, micEnabled: false };
-  assert.equal((await alice.timeout(1000).emitWithAck('webrtc:media-state', {
+  const updated = nextMediaState(bob);
+  assert.deepEqual(await alice.timeout(1000).emitWithAck('webrtc:media-state', {
     ...update, peerId: bob.id, uid: 'bob',
-  })).ok, true);
+  }), { ok: true, data: { roomId: roomA } });
   assert.deepEqual(await updated, { ...update, peerId: alice.id, uid: 'alice' });
-  const list = await joinMedia(bob);
-  assert.equal(list.participants.find(participant => participant.peerId === alice.id)?.cameraEnabled, true);
-  await joinStudy(tab);
-  assert.equal(leaked, false);
-  const invalid = await alice.timeout(1000).emitWithAck('webrtc:media-state', {
-    roomId: roomA, cameraEnabled: 'true', micEnabled: 0,
+
+  const denied = await tab.timeout(1000).emitWithAck('webrtc:media-state', {
+    ...update, peerId: alice.id, uid: 'alice', micEnabled: true,
   });
-  assert.equal(!invalid.ok && invalid.error.code, 'INVALID_MEDIA_STATE');
+  assert.equal(!denied.ok && denied.error.code, 'MEDIA_NOT_JOINED');
+  assert.deepEqual((await joinMedia(bob)).participants, [
+    { peerId: alice.id, uid: 'alice', cameraEnabled: true, micEnabled: false },
+    { peerId: bob.id, uid: 'bob', cameraEnabled: false, micEnabled: false },
+  ]);
+  assert.deepEqual(await joinMedia(carol, roomB), otherRoomBefore);
+  assert.deepEqual(unexpected, []);
+});
+
+test('US13-BE-11: rechaza estados inválidos sin difundir ni modificar el listado', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const before = await joinMedia(bob);
+  const updates: Parameters<ServerEvents['webrtc:media-state']>[0][] = [];
+  bob.on('webrtc:media-state', update => updates.push(update));
+
+  for (const state of [
+    { cameraEnabled: 'true', micEnabled: false },
+    { cameraEnabled: false, micEnabled: 0 },
+    { cameraEnabled: true },
+    { micEnabled: true },
+  ]) {
+    const result = await alice.timeout(1000).emitWithAck('webrtc:media-state', { roomId: roomA, ...state });
+    assert.equal(!result.ok && result.error.code, 'INVALID_MEDIA_STATE');
+  }
+
+  assert.deepEqual(await joinMedia(bob), before);
+  assert.deepEqual(updates, []);
 });
 
 test('WebRTC leave es idempotente y conserva el chat', webRtcOptions, async t => {
@@ -1389,9 +1509,14 @@ test('WebRTC limpia al salir de study y exige volver a entrar', webRtcOptions, a
   assert.equal((await joinMedia(alice)).participants.length, 1);
 });
 
-test('WebRTC limpia al desconectar y asigna otro peerId al reconectar', webRtcOptions, async t => {
+test('US13-BE-14: WebRTC limpia al desconectar y asigna otro peerId al reconectar', webRtcOptions, async t => {
   const { alice, bob } = await mediaFixture(t);
   const oldId = bob.id;
+  const state = { roomId: roomA, cameraEnabled: true, micEnabled: true };
+  const before = nextMediaState(alice);
+  assert.deepEqual(await bob.timeout(1000).emitWithAck('webrtc:media-state', state),
+    { ok: true, data: { roomId: roomA } });
+  assert.deepEqual(await before, { ...state, peerId: oldId, uid: 'bob' });
   const left = nextParticipantLeft(alice);
   bob.disconnect();
   assert.equal((await left).peerId, oldId);
@@ -1404,6 +1529,15 @@ test('WebRTC limpia al desconectar y asigna otro peerId al reconectar', webRtcOp
   const rejoined = await joinMedia(bob);
   assert.notEqual(rejoined.peerId, oldId);
   assert.ok(!rejoined.participants.some(participant => participant.peerId === oldId));
+  assert.deepEqual(rejoined.participants.find(peer => peer.peerId === rejoined.peerId),
+    { peerId: rejoined.peerId, uid: 'bob', cameraEnabled: false, micEnabled: false });
+
+  const updated = nextMediaState(alice);
+  assert.deepEqual(await bob.timeout(1000).emitWithAck('webrtc:media-state', state),
+    { ok: true, data: { roomId: roomA } });
+  assert.deepEqual(await updated, { ...state, peerId: rejoined.peerId, uid: 'bob' });
+  assert.deepEqual((await joinMedia(alice)).participants.find(peer => peer.peerId === rejoined.peerId),
+    { peerId: rejoined.peerId, uid: 'bob', cameraEnabled: true, micEnabled: true });
 });
 
 test('WebRTC limpia al eliminar la sala observada', webRtcOptions, async t => {
