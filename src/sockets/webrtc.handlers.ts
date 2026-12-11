@@ -3,12 +3,20 @@ import type { IssueIceConfig } from '../services/ice-config.service';
 import type { createMediaAccess } from '../services/media-access.service';
 import type { MediaSession, createMediaSessions } from '../services/media-session.service';
 import { isRoomId } from '../services/room.service';
-import { RoomError, type IceCandidate, type RealtimeServer, type RealtimeSocket, type Reply } from './contracts';
+import { RoomError, type IceCandidate, type PresentationState, type RealtimeServer, type RealtimeSocket, type Reply } from './contracts';
 import { leaveStudy, roomIdFrom, studyChannel } from './room.handlers';
 
 const MAX_PENDING = 128;
 const BURST = 256;
 const PER_SECOND = 128;
+const SHARE_ID = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
+
+function screenShareId(value: unknown) {
+  if (typeof value !== 'string' || value.length !== 36 || !SHARE_ID.test(value)) {
+    throw new RoomError('INVALID_SCREEN_SHARE');
+  }
+  return value;
+}
 
 function description<T extends 'offer' | 'answer'>(value: unknown, type: T) {
   if (!value || typeof value !== 'object' || !('type' in value) || value.type !== type ||
@@ -313,6 +321,27 @@ export function registerWebrtcHandlers(
       return { roomId };
     });
   });
+
+  function screenShare(payload: unknown, ack: Reply<PresentationState> | undefined, stop: boolean) {
+    const { roomId: requestedRoom, shareId } = fields(payload);
+    const receivedSession = typeof requestedRoom === 'string' ? media.get(requestedRoom, socket) : undefined;
+
+    schedule(ack, async () => {
+      const roomId = roomIdFrom(payload);
+      const id = stop ? screenShareId(shareId) : undefined;
+      const session = requireParticipant(roomId, receivedSession);
+      await requireAccess(roomId, session.controller.signal, () => media.get(roomId, socket) === session,
+        'MEDIA_NOT_JOINED');
+      const current = requireParticipant(roomId, session);
+      // La adquisición y la mutación son síncronas tras verificar la sesión vigente.
+      return id
+        ? media.stopPresentation(roomId, current, id)
+        : media.startPresentation(roomId, current);
+    });
+  }
+
+  socket.on('webrtc:screen-share:start', (payload, ack) => screenShare(payload, ack, false));
+  socket.on('webrtc:screen-share:stop', (payload, ack) => screenShare(payload, ack, true));
 
   const cleanup = () => {
     lifetime.abort();
