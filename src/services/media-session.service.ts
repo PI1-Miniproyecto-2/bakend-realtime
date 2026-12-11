@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { MediaParticipant } from '../models/media-participant';
-import { RoomError, type RealtimeServer, type RealtimeSocket } from '../sockets/contracts';
+import { RoomError, type Presentation, type PresentationState, type RealtimeServer, type RealtimeSocket } from '../sockets/contracts';
 import { studyChannel } from '../sockets/room.handlers';
 
 const mediaChannel = (roomId: string) => `media:${roomId}`;
@@ -11,6 +12,7 @@ export interface MediaSession {
 
 export function createMediaSessions(io: RealtimeServer) {
   const rooms = new Map<string, Map<string, MediaParticipant>>();
+  const presentations = new Map<string, { owner: MediaSession; presentation: Presentation }>();
   const studies = new WeakMap<RealtimeSocket, Map<string, {
     controller: AbortController;
     media?: MediaSession;
@@ -50,14 +52,28 @@ export function createMediaSessions(io: RealtimeServer) {
     return membership.media;
   }
 
+  function presentationState(roomId: string): PresentationState {
+    return { roomId, presentation: presentations.get(roomId)?.presentation ?? null };
+  }
+
+  function publishPresentation(roomId: string) {
+    const state = presentationState(roomId);
+    io.to(mediaChannel(roomId)).emit('webrtc:screen-share:state', state);
+    return state;
+  }
+
   function snapshot(roomId: string) {
-    return { roomId, participants: Array.from(rooms.get(roomId)?.values() ?? [], member => ({ ...member })) };
+    return {
+      ...presentationState(roomId),
+      participants: Array.from(rooms.get(roomId)?.values() ?? [], member => ({ ...member })),
+    };
   }
 
   function remove(roomId: string, socket: RealtimeSocket) {
     const membership = studies.get(socket)?.get(roomId);
-    if (membership?.media) {
-      membership.media.controller.abort();
+    const session = membership?.media;
+    if (membership && session) {
+      session.controller.abort();
       delete membership.media;
     }
     const room = rooms.get(roomId);
@@ -66,7 +82,10 @@ export function createMediaSessions(io: RealtimeServer) {
 
     room.delete(socket.id);
     if (!room.size) rooms.delete(roomId);
+    const released = session !== undefined && presentations.get(roomId)?.owner === session;
+    if (released) presentations.delete(roomId);
     if (socket.rooms.has(mediaChannel(roomId))) void socket.leave(mediaChannel(roomId));
+    if (released) publishPresentation(roomId);
     const event = { roomId, ...participant };
     socket.emit('webrtc:participant-left', event);
     io.to(mediaChannel(roomId)).emit('webrtc:participant-left', event);
@@ -111,6 +130,26 @@ export function createMediaSessions(io: RealtimeServer) {
         io.to(mediaChannel(roomId)).emit('webrtc:participants', snapshot(roomId));
       }
       return { ...snapshot(roomId), peerId: socket.id };
+    },
+    startPresentation(roomId: string, owner: MediaSession & { participant: MediaParticipant }) {
+      const active = presentations.get(roomId);
+      if (active) {
+        if (active.owner !== owner) throw new RoomError('SCREEN_SHARE_BUSY');
+        return presentationState(roomId);
+      }
+
+      const { peerId, uid } = owner.participant;
+      presentations.set(roomId, { owner, presentation: { shareId: randomUUID(), peerId, uid } });
+      return publishPresentation(roomId);
+    },
+    stopPresentation(roomId: string, owner: MediaSession, shareId: string) {
+      const active = presentations.get(roomId);
+      if (!active) return presentationState(roomId);
+      if (active.owner !== owner) throw new RoomError('FORBIDDEN');
+      if (active.presentation.shareId !== shareId) return presentationState(roomId);
+
+      presentations.delete(roomId);
+      return publishPresentation(roomId);
     },
     remove,
     removeSocket(socket: RealtimeSocket) {

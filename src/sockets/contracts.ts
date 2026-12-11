@@ -8,6 +8,8 @@ const messages = {
   INVALID_SDP: 'Descripción SDP inválida',
   ICE_NOT_CONFIGURED: 'El servicio no tiene servidores ICE configurados',
   INVALID_ICE: 'Candidato ICE inválido',
+  INVALID_SCREEN_SHARE: 'Identificador de presentación inválido',
+  SCREEN_SHARE_BUSY: 'Ya existe una presentación activa en la sala',
   INVALID_MEDIA_STATE: 'Los estados de cámara y micrófono deben ser booleanos',
   INVALID_TARGET: 'El participante destinatario no está disponible',
   MEDIA_NOT_JOINED: 'Debes entrar a la videollamada primero',
@@ -50,7 +52,17 @@ export interface Presence extends RoomPayload {
   users: string[];
 }
 
-export interface Participants extends RoomPayload {
+export interface Presentation {
+  shareId: string;
+  peerId: string;
+  uid: string;
+}
+
+export interface PresentationState extends RoomPayload {
+  presentation: Presentation | null;
+}
+
+export interface Participants extends PresentationState {
   participants: MediaParticipant[];
 }
 
@@ -77,6 +89,8 @@ export interface DescriptionSignal<T extends 'offer' | 'answer'> extends SignalO
 }
 
 export interface ClientEvents {
+  'webrtc:screen-share:start': (payload: unknown, ack?: Reply<PresentationState>) => void;
+  'webrtc:screen-share:stop': (payload: unknown, ack?: Reply<PresentationState>) => void;
   'webrtc:ice-config': (payload: unknown, ack?: Reply<IceConfig>) => void;
   'webrtc:join': (payload: unknown, ack?: Reply<MediaJoin>) => void;
   'webrtc:leave': (payload: unknown, ack?: Reply<RoomPayload>) => void;
@@ -108,6 +122,7 @@ export interface ClientEvents {
 }
 
 export interface ServerEvents {
+  'webrtc:screen-share:state': (payload: PresentationState) => void;
   'webrtc:participants': (payload: Participants) => void;
   'webrtc:participant-joined': (payload: ParticipantEvent) => void;
   'webrtc:participant-left': (payload: ParticipantEvent) => void;
