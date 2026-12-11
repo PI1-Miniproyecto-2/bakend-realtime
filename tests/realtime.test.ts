@@ -1209,8 +1209,8 @@ test('WebRTC admite al propietario y publica el listado inicial', webRtcOptions,
     resolve => alice.once('webrtc:participants', resolve),
   );
   const own = { peerId: alice.id, uid: 'alice', cameraEnabled: false, micEnabled: false };
-  assert.deepEqual(await joinMedia(alice), { roomId: roomA, peerId: alice.id, participants: [own] });
-  assert.deepEqual(await list, { roomId: roomA, participants: [own] });
+  assert.deepEqual(await joinMedia(alice), { roomId: roomA, peerId: alice.id, participants: [own], presentation: null });
+  assert.deepEqual(await list, { roomId: roomA, participants: [own], presentation: null });
 });
 
 test('WebRTC rechaza entrada sin study y sin membresía', webRtcOptions, async t => {
@@ -1408,8 +1408,8 @@ test('US13-BE-07 y 13: un peer nuevo recibe los estados independientes de dos pe
     { peerId: tab.id, uid: 'alice', ...tabState },
     { peerId: bob.id, uid: 'bob', cameraEnabled: false, micEnabled: false },
   ];
-  assert.deepEqual(await joinMedia(bob), { roomId: roomA, peerId: bob.id, participants });
-  assert.deepEqual(await list, { roomId: roomA, participants });
+  assert.deepEqual(await joinMedia(bob), { roomId: roomA, peerId: bob.id, participants, presentation: null });
+  assert.deepEqual(await list, { roomId: roomA, participants, presentation: null });
 });
 
 test('US13-BE-08: la cola difunde cambios consecutivos en orden y conserva el último', webRtcOptions, async t => {
@@ -2094,3 +2094,387 @@ for (const interruption of ['membresía', 'revocación', 'desconexión', 'salida
     resume.resolve();
   });
 }
+
+type ScreenState = Parameters<ServerEvents['webrtc:screen-share:state']>[0];
+
+function nextScreenState(socket: Client) {
+  return new Promise<ScreenState>(resolve => socket.once('webrtc:screen-share:state', resolve));
+}
+
+function nextMediaList(socket: Client) {
+  return new Promise<Parameters<ServerEvents['webrtc:participants']>[0]>(
+    resolve => socket.once('webrtc:participants', resolve),
+  );
+}
+
+function startScreen(socket: Client, roomId = roomA) {
+  return socket.timeout(2000).emitWithAck('webrtc:screen-share:start', { roomId });
+}
+
+function stopScreen(socket: Client, shareId: string, roomId = roomA) {
+  return socket.timeout(2000).emitWithAck('webrtc:screen-share:stop', { roomId, shareId });
+}
+
+async function startPresentation(socket: Client, roomId = roomA) {
+  const result = await startScreen(socket, roomId);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.roomId, roomId);
+  assert.ok(result.data.presentation);
+  return result.data.presentation;
+}
+
+test('US14-BE-01 a 06, 10, 21 y 24: ciclo de presentación y admisión tardía', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  assert.equal((await joinMedia(alice)).presentation, null);
+
+  const aliceActive = nextScreenState(alice);
+  const bobActive = nextScreenState(bob);
+  const start = await alice.timeout(1000).emitWithAck('webrtc:screen-share:start', {
+    roomId: roomA, peerId: bob.id, uid: 'bob', shareId: randomUUID(),
+  });
+  assert.equal(start.ok, true);
+  const presentation = start.data.presentation;
+  assert.ok(presentation);
+  assert.match(presentation.shareId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  assert.deepEqual(presentation, { shareId: presentation.shareId, peerId: alice.id, uid: 'alice' });
+  assert.deepEqual(start.data, { roomId: roomA, presentation });
+  assert.deepEqual(await aliceActive, start.data);
+  assert.deepEqual(await bobActive, start.data);
+
+  const busy = await startScreen(bob);
+  assert.equal(!busy.ok && busy.error.code, 'SCREEN_SHARE_BUSY');
+  const forbidden = await bob.timeout(1000).emitWithAck('webrtc:screen-share:stop', {
+    roomId: roomA, shareId: presentation.shareId, peerId: alice.id, uid: 'alice',
+  });
+  assert.equal(!forbidden.ok && forbidden.error.code, 'FORBIDDEN');
+  assert.deepEqual((await joinMedia(bob)).presentation, presentation);
+
+  const late = await connect('bob');
+  await joinStudy(late);
+  const list = nextMediaList(late);
+  const joined = await joinMedia(late);
+  assert.equal(joined.peerId, late.id);
+  assert.notEqual(late.id, bob.id);
+  assert.equal(joined.participants.length, 3);
+  assert.deepEqual(joined.presentation, presentation);
+  assert.deepEqual(await list, { roomId: roomA, participants: joined.participants, presentation });
+
+  const cleared = { roomId: roomA, presentation: null };
+  const stopEvents = [alice, bob, late].map(nextScreenState);
+  assert.deepEqual(await stopScreen(alice, presentation.shareId), { ok: true, data: cleared });
+  assert.deepEqual(await Promise.all(stopEvents), [cleared, cleared, cleared]);
+
+  const activeAgain = nextScreenState(alice);
+  const next = await startPresentation(bob);
+  assert.equal(next.peerId, bob.id);
+  assert.notEqual(next.shareId, presentation.shareId);
+  assert.deepEqual(await activeAgain, { roomId: roomA, presentation: next });
+});
+
+test('US14-BE-07 a 09 y 20: adquisición concurrente, duplicados y stop anterior', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const sockets = [alice, bob];
+  const states = sockets.map(socket => {
+    const received: ScreenState[] = [];
+    socket.on('webrtc:screen-share:state', event => received.push(event));
+    return received;
+  });
+
+  const results = await Promise.all(sockets.map(socket => startScreen(socket)));
+  const winners = sockets.filter((_, index) => results[index].ok);
+  assert.equal(winners.length, 1);
+  const winner = winners[0];
+  const loser = results[sockets.findIndex(socket => socket !== winner)];
+  assert.equal(!loser.ok && loser.error.code, 'SCREEN_SHARE_BUSY');
+
+  const repeated = await startPresentation(winner);
+  const original = results.find(result => result.ok);
+  assert.deepEqual(repeated, original?.data.presentation);
+  assert.equal(repeated.peerId, winner.id);
+  const stopped = { ok: true, data: { roomId: roomA, presentation: null } };
+  assert.deepEqual(await stopScreen(winner, repeated.shareId), stopped);
+  assert.deepEqual(await stopScreen(winner, repeated.shareId), stopped);
+
+  const next = await startPresentation(winner);
+  assert.notEqual(next.shareId, repeated.shareId);
+  assert.deepEqual(await stopScreen(winner, repeated.shareId),
+    { ok: true, data: { roomId: roomA, presentation: next } });
+  // El ACK de cada receptor queda detrás de las difusiones previas en su conexión.
+  for (const [index, socket] of sockets.entries()) {
+    assert.deepEqual((await joinMedia(socket)).presentation, next);
+    assert.deepEqual(states[index], [repeated, null, next].map(presentation => ({ roomId: roomA, presentation })));
+  }
+});
+
+test('US14-BE-11 a 13 y 26: validación, errores sin callback y aislamiento', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  const studyOnly = await connect('bob');
+  const other = await connect('carol');
+  await joinStudy(studyOnly);
+  await joinStudy(other, roomB);
+  await joinMedia(other, roomB);
+
+  const unexpected: ScreenState[] = [];
+  for (const socket of [studyOnly, other]) {
+    socket.on('webrtc:screen-share:state', state => unexpected.push(state));
+  }
+  const denied = await startScreen(studyOnly);
+  assert.equal(!denied.ok && denied.error.code, 'MEDIA_NOT_JOINED');
+  const badStart = await startScreen(alice, '../rooms');
+  assert.equal(!badStart.ok && badStart.error.code, 'INVALID_ROOM');
+  const badStop = await stopScreen(alice, randomUUID(), '../rooms');
+  assert.equal(!badStop.ok && badStop.error.code, 'INVALID_ROOM');
+
+  const event = nextScreenState(bob);
+  const active = await startPresentation(alice);
+  assert.deepEqual(await event, { roomId: roomA, presentation: active });
+
+  for (const shareId of [undefined, 3, 'invalid', active.shareId + '\n']) {
+    const result = await alice.timeout(1000).emitWithAck('webrtc:screen-share:stop', { roomId: roomA, shareId });
+    assert.equal(!result.ok && result.error.code, 'INVALID_SCREEN_SHARE');
+  }
+  const error = new Promise<Parameters<ServerEvents['webrtc:error']>[0]>(
+    resolve => alice.once('webrtc:error', resolve),
+  );
+  alice.emit('webrtc:screen-share:stop', { roomId: roomA, shareId: 'invalid' });
+  assert.equal((await error).code, 'INVALID_SCREEN_SHARE');
+  assert.deepEqual((await joinMedia(bob)).presentation, active);
+
+  const otherActive = await startPresentation(other, roomB);
+  assert.equal(otherActive.peerId, other.id);
+  assert.deepEqual(await stopScreen(alice, active.shareId), { ok: true, data: { roomId: roomA, presentation: null } });
+  assert.deepEqual((await joinMedia(other, roomB)).presentation, otherActive);
+  await joinStudy(studyOnly);
+  assert.deepEqual(unexpected, [{ roomId: roomB, presentation: otherActive }]);
+});
+
+for (const [id, exit] of [
+  ['14', 'disconnect'], ['15', 'webrtc:leave'], ['16', 'room:leave'],
+] as const) {
+  test(`US14-BE-${id}: libera al presentador mediante ${exit}`, webRtcOptions, async t => {
+    const { alice, bob } = await mediaFixture(t);
+    const started = nextScreenState(bob);
+    const active = await startPresentation(alice);
+    assert.deepEqual(await started, { roomId: roomA, presentation: active });
+    const cleared = nextScreenState(bob);
+    const list = nextMediaList(bob);
+    if (exit === 'disconnect') alice.disconnect();
+    else assert.deepEqual(await alice.timeout(1000).emitWithAck(exit, { roomId: roomA }),
+      { ok: true, data: { roomId: roomA } });
+
+    assert.deepEqual(await cleared, { roomId: roomA, presentation: null });
+    const snapshot = await list;
+    assert.equal(snapshot.presentation, null);
+    assert.deepEqual(snapshot.participants.map(peer => peer.peerId), [bob.id]);
+    if (exit === 'webrtc:leave') {
+      assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+    }
+    assert.notEqual((await startPresentation(bob)).shareId, active.shareId);
+  });
+}
+
+for (const cause of ['membresía', 'token', 'perfil', 'borrado', 'observador'] as const) {
+  test(`US14-BE-17: libera la presentación tras pérdida de ${cause}`, webRtcOptions, async t => {
+    const { alice, bob, documents, revoked, publishRoom, observerErrors, listeners } = await mediaFixture(t, true);
+    const path = `rooms/${roomA}`;
+    const original = documents.get(path)!;
+    await startPresentation(bob);
+    const left = new Promise<void>(resolve => {
+      const ownDeparture: ServerEvents['webrtc:participant-left'] = ({ peerId }) => {
+        if (peerId !== bob.id) return;
+        bob.off('webrtc:participant-left', ownDeparture);
+        resolve();
+      };
+      bob.on('webrtc:participant-left', ownDeparture);
+    });
+    const states: ScreenState[] = [];
+    alice.on('webrtc:screen-share:state', state => states.push(state));
+    const removesEveryone = cause === 'borrado' || cause === 'observador';
+    const list = removesEveryone ? undefined : nextMediaList(alice);
+
+    if (cause === 'membresía') {
+      documents.set(path, { ...original, participantUids: [] });
+      publishRoom(roomA);
+    } else if (cause === 'token' || cause === 'perfil') {
+      if (cause === 'token') revoked.add('bob');
+      else documents.delete('users/bob');
+      const denied = await startScreen(bob);
+      assert.equal(!denied.ok && denied.error.code, 'FORBIDDEN');
+    } else if (cause === 'borrado') {
+      documents.delete(path);
+      publishRoom(roomA);
+    } else {
+      observerErrors.get(path)!(new Error('detalle simulado'));
+    }
+
+    await left;
+    if (list) {
+      assert.equal((await list).presentation, null);
+      assert.deepEqual(states, [{ roomId: roomA, presentation: null }]);
+    } else {
+      assert.equal(listeners.has(path), false);
+      documents.set(path, original);
+      await joinStudy(alice);
+    }
+    assert.equal((await joinMedia(alice)).presentation, null);
+    assert.equal((await startPresentation(alice)).peerId, alice.id);
+  });
+}
+
+test('US14-BE-18: la salida de otro participante conserva la presentación', webRtcOptions, async t => {
+  const { alice, bob } = await mediaFixture(t);
+  const presentation = await startPresentation(alice);
+  const unexpected: ScreenState[] = [];
+  alice.on('webrtc:screen-share:state', state => unexpected.push(state));
+  const list = nextMediaList(alice);
+  assert.equal((await bob.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+  assert.deepEqual((await list).presentation, presentation);
+  assert.deepEqual((await joinMedia(alice)).presentation, presentation);
+  assert.deepEqual(unexpected, []);
+});
+
+for (const exit of ['reingreso', 'desconexión'] as const) {
+  test(`US14-BE-19: descarta un inicio pendiente tras ${exit}`, webRtcOptions, async t => {
+    const { alice, bob, tokenChecks } = await mediaFixture(t);
+    const entered = gate();
+    const resume = gate();
+    const completed = gate();
+    t.after(resume.resolve);
+    tokenChecks.set('alice', async () => {
+      tokenChecks.delete('alice');
+      entered.resolve();
+      await resume.promise;
+      completed.resolve();
+    });
+
+    const oldId = alice.id;
+    const states: ScreenState[] = [];
+    bob.on('webrtc:screen-share:state', state => states.push(state));
+
+    const pending = exit === 'reingreso' ? startScreen(alice) : undefined;
+    if (!pending) alice.emit('webrtc:screen-share:start', { roomId: roomA });
+    await entered.promise;
+    const left = nextParticipantLeft(bob);
+    if (exit === 'reingreso') {
+      assert.equal((await alice.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+      const stale = await pending;
+      assert.equal(stale && !stale.ok && stale.error.code, 'MEDIA_NOT_JOINED');
+    } else {
+      alice.disconnect();
+    }
+    assert.equal((await left).peerId, oldId);
+    if (exit === 'desconexión') {
+      await connection(alice);
+      await joinStudy(alice);
+    }
+    const rejoined = await joinMedia(alice);
+    if (exit === 'reingreso') assert.equal(rejoined.peerId, oldId);
+    else assert.notEqual(rejoined.peerId, oldId);
+    assert.equal(rejoined.presentation, null);
+
+    const current = await startPresentation(alice);
+    resume.resolve();
+    await completed.promise;
+    assert.deepEqual((await joinMedia(bob)).presentation, current);
+    assert.deepEqual(states, [{ roomId: roomA, presentation: current }]);
+  });
+}
+
+test('US14-BE-22 y 23: cuatro clientes alternan presentación y medios con señalización y chat', webRtcOptions, async t => {
+  const { alice, bob, connect } = await mediaFixture(t);
+  const peers = [alice, bob, await connect('alice'), await connect('bob')];
+  for (const peer of peers.slice(2)) {
+    await joinStudy(peer);
+    await joinMedia(peer);
+  }
+
+  const mediaStates = peers.map((peer, index) => ({
+    peerId: peer.id,
+    uid: index % 2 === 0 ? 'alice' : 'bob',
+    cameraEnabled: index % 2 === 0,
+    micEnabled: index >= 2,
+  }));
+  const histories = peers.map(peer => {
+    const states: ScreenState[] = [];
+    peer.on('webrtc:screen-share:state', state => states.push(state));
+    return states;
+  });
+  const expected: ScreenState[] = [];
+  for (const [index, presenter] of peers.entries()) {
+    const sender = peers[(index + 1) % peers.length];
+    const presentation = await startPresentation(presenter);
+    expected.push({ roomId: roomA, presentation });
+    const observed = nextMediaState(sender);
+    const { cameraEnabled, micEnabled } = mediaStates[index];
+    assert.deepEqual(await presenter.timeout(1000).emitWithAck('webrtc:media-state', {
+      roomId: roomA, cameraEnabled, micEnabled,
+    }), { ok: true, data: { roomId: roomA } });
+    assert.deepEqual(await observed, { roomId: roomA, ...mediaStates[index] });
+    assert.deepEqual((await joinMedia(sender)).presentation, presentation);
+
+    const relayed = new Promise<Parameters<ServerEvents['webrtc:offer']>[0]>(
+      resolve => presenter.once('webrtc:offer', resolve),
+    );
+    assert.deepEqual(await sender.timeout(1000).emitWithAck('webrtc:offer', {
+      roomId: roomA, targetPeerId: presenter.id, description: offer,
+    }), { ok: true, data: { roomId: roomA } });
+    assert.deepEqual(await relayed, {
+      roomId: roomA, fromPeerId: sender.id, fromUid: mediaStates[(index + 1) % peers.length].uid,
+      description: offer,
+    });
+
+    const message = new Promise<Message>(resolve => sender.once('chat:message', resolve));
+    const chat = await presenter.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' });
+    assert.equal(chat.ok, true);
+    assert.deepEqual(await message, chat.data);
+    const cleared = { roomId: roomA, presentation: null };
+    assert.deepEqual(await stopScreen(presenter, presentation.shareId), { ok: true, data: cleared });
+    expected.push(cleared);
+  }
+
+  for (const [index, peer] of peers.entries()) {
+    const snapshot = await joinMedia(peer);
+    assert.equal(snapshot.presentation, null);
+    assert.deepEqual(snapshot.participants, mediaStates);
+    assert.deepEqual(histories[index], expected);
+  }
+});
+
+test('US14-BE-25: cierre con una presentación activa libera conexiones y observadores', webRtcOptions, async t => {
+  const { alice, bob, close, listeners, observerErrors, url } = await mediaFixture(t, true);
+  const started = nextScreenState(bob);
+  const active = await startPresentation(alice);
+  assert.deepEqual(await started, { roomId: roomA, presentation: active });
+  const disconnected = [alice, bob].map(peer => new Promise<void>(
+    resolve => peer.once('disconnect', () => resolve()),
+  ));
+  await Promise.all([close(), close(), ...disconnected]);
+  assert.equal(listeners.size, 0);
+  assert.equal(observerErrors.size, 0);
+  await assert.rejects(fetch(`${url}/health`));
+});
+
+test('US14-BE-15 y 19: salir libera la presentación con la cola multimedia saturada', webRtcOptions, async t => {
+  const { alice, bob, tokenChecks } = await mediaFixture(t);
+  const started = nextScreenState(bob);
+  const active = await startPresentation(alice);
+  assert.deepEqual(await started, { roomId: roomA, presentation: active });
+
+  const resume = gate();
+  t.after(resume.resolve);
+  tokenChecks.set('alice', () => {
+    tokenChecks.delete('alice');
+    return resume.promise;
+  });
+  const queued = Array.from({ length: 129 }, () => startScreen(alice));
+  const saturated = await queued[128];
+  assert.equal(!saturated.ok && saturated.error.code, 'MEDIA_LIMIT');
+
+  const cleared = nextScreenState(bob);
+  assert.equal((await alice.timeout(1000).emitWithAck('webrtc:leave', { roomId: roomA })).ok, true);
+  assert.deepEqual(await cleared, { roomId: roomA, presentation: null });
+  const cancelled = await Promise.all(queued.slice(0, 128));
+  assert.ok(cancelled.every(result => !result.ok && result.error.code === 'MEDIA_NOT_JOINED'));
+  assert.equal((await alice.timeout(1000).emitWithAck('chat:send', { roomId: roomA, content: 'Hola' })).ok, true);
+  resume.resolve();
+});
