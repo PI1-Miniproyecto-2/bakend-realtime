@@ -2,22 +2,29 @@
   "name": "bakend-realtime",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts --local-env=coturn",
     "dev:cloudflare": "tsx src/server.ts --local-env=cloudflare",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "pretest": "npm run build"
   },
   "dependencies": {
     "dotenv": "^18.0.9",
     "firebase-admin": "^13.10.0",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.1",
+    "swagger-ui-dist": "^5.36.0"
   },
   "devDependencies": {
+    "@apidevtools/swagger-parser": "^10.1.1",
+    "@asyncapi/parser": "^3.6.6",
     "@types/node": "^20.19.43",
+    "ajv": "^8.20.0",
     "socket.io-client": "^4.8.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

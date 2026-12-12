@@ -4,7 +4,7 @@ import type { MediaParticipant } from '../models/media-participant';
 import type { Server, Socket } from 'socket.io';
 import type { Message, MessageHistory } from '../models/message';
 
-const messages = {
+export const messages = {
   INVALID_SDP: 'Descripción SDP inválida',
   ICE_NOT_CONFIGURED: 'El servicio no tiene servidores ICE configurados',
   INVALID_ICE: 'Candidato ICE inválido',
