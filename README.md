@@ -2,6 +2,33 @@
 
 AulaPro usa un servidor HTTP de Node.js con Socket.IO para salas, presencia y chat. Firebase Admin verifica la identidad y Firestore almacena los perfiles, las salas de US-06 y los mensajes. La API REST administra las salas. Realtime consulta esas salas y escribe únicamente en `realtime_messages`. TS-03 añade señalización WebRTC y configuración STUN/TURN para el navegador.
 
+## Documentación interactiva · Sprint 5
+
+| Consulta | Local | Render tras desplegar esta rama |
+| --- | --- | --- |
+| Swagger UI · diagnóstico HTTP | [Abrir Swagger](http://localhost:3001/api-docs/) · [OpenAPI JSON](http://localhost:3001/openapi.json) | [Abrir Swagger](https://bakend-realtime.onrender.com/api-docs/) · [OpenAPI JSON](https://bakend-realtime.onrender.com/openapi.json) |
+| AsyncAPI · eventos Socket.IO, mensajes y ACK | [Abrir eventos](http://localhost:3001/realtime-docs/) · [AsyncAPI JSON](http://localhost:3001/asyncapi.json) | [Abrir eventos](https://bakend-realtime.onrender.com/realtime-docs/) · [AsyncAPI JSON](https://bakend-realtime.onrender.com/asyncapi.json) |
+
+Con las variables de ejecución exportadas según la sección siguiente, ejecuta `npm ci && npm run build && npm start`. Abre los enlaces locales en tu navegador y ajusta el puerto si cambiaste `PORT` o `HOST_PORT`. Las páginas son públicas. Swagger permite consultar `GET /health` desde el propio origen. En AsyncAPI elige la dirección y el evento, luego despliega sus esquemas. La [API REST de gestión](https://backend-api-yzvv.onrender.com/api-docs/) se publica por separado.
+
+Ejemplo de cliente con `socket.io-client` desde un origen permitido. Sustituye el marcador ficticio en memoria por un ID token vigente de Firebase.
+
+```ts
+import { io } from 'socket.io-client';
+
+const socket = io('http://localhost:3001', { auth: { token: 'ID_TOKEN_FICTICIO' } });
+socket.on('connect', () => {
+  socket.emit('room:join', { roomId: 'SalaDemo123456789012' }, (ack: { ok: boolean }) => {
+    if (ack.ok) console.info('Ingreso confirmado');
+  });
+});
+socket.on('connect_error', error => console.warn(error.message));
+```
+
+Al renovar el token, actualiza `socket.auth`, reconecta y recupera las membresías. No reintentes automáticamente `webrtc:screen-share:start` por sala. Un inicio antiguo puede reabrir una presentación finalizada.
+
+Para actualizar contratos, contrasta los handlers y servicios con [contracts.ts](src/sockets/contracts.ts). Modifica [modelos y ejemplos](src/docs/models.ts), [operaciones](src/docs/asyncapi.ts) o [OpenAPI y vistas](src/docs/http.ts). Ejecuta `npm run typecheck && npm test`. La compilación genera las vistas a través del código de `dist`, sin copiar Markdown. Consulta el [informe S5-C08](docs/S5-C08-documentacion-api.md), [salas y chat](docs/TS-02-contrato-realtime.md) y [WebRTC](docs/TS-03-contrato-webrtc.md).
+
 ## Ejecución local
 
 Requiere Node.js 20 o superior. Ejecuta `npm ci` y usa `.env.example` como plantilla para el archivo privado de la modalidad elegida. Configura el mismo proyecto Firebase que usan la API y el frontend. Firebase Admin utiliza Application Default Credentials (ADC). Si usas `GOOGLE_APPLICATION_CREDENTIALS`, indica la ruta de un archivo autorizado fuera del repositorio.
