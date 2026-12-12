@@ -1,3 +1,4 @@
+import { serveDocs } from './docs/http';
 import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import { socketAuth, type TokenVerifier } from './middlewares/socket-auth.middleware';
@@ -25,6 +26,7 @@ interface AppOptions {
 
 export function createApp(options: AppOptions) {
   const http = createServer((request, response) => {
+    if (serveDocs(request, response)) return;
     const healthy = request.method === 'GET' && request.url === '/health';
     response.writeHead(healthy ? 200 : 404, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(healthy ? { status: 'ok' } : { error: 'Not found' }));
